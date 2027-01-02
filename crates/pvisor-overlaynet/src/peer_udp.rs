@@ -28,6 +28,8 @@ struct Member {
     address: Ipv4Addr,
     gateway: Ipv4Addr,
     aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    segments: Vec<String>,
     endpoint: SocketAddrV4,
     generation: [u8; 16],
     instance: Option<String>,
@@ -54,7 +56,11 @@ fn read_member(path: &Path) -> anyhow::Result<Member> {
     );
     Ok(serde_json::from_reader(File::open(path)?.take(4097))?)
 }
-fn load(config: &PeerNetworkConfig, address: Ipv4Addr) -> anyhow::Result<Member> {
+fn load(
+    config: &PeerNetworkConfig,
+    segments: &[String],
+    address: Ipv4Addr,
+) -> anyhow::Result<Member> {
     ensure!(
         member_address(address)
             && address != config.gateway
@@ -80,6 +86,7 @@ fn load(config: &PeerNetworkConfig, address: Ipv4Addr) -> anyhow::Result<Member>
     let member = read_member(&slot.join("peer.json"))?;
     ensure!(
         member.version == 2
+            && crate::peer_protocol::share_segment(segments, &member.segments)
             && member.address == address
             && member.gateway == config.gateway
             && member.endpoint.ip().is_loopback()
@@ -88,7 +95,11 @@ fn load(config: &PeerNetworkConfig, address: Ipv4Addr) -> anyhow::Result<Member>
     );
     Ok(member)
 }
-pub(crate) fn lookup_peer_name(config: &PeerNetworkConfig, name: &str) -> Option<Ipv4Addr> {
+pub(crate) fn lookup_peer_name(
+    config: &PeerNetworkConfig,
+    segments: &[String],
+    name: &str,
+) -> Option<Ipv4Addr> {
     if config.aliases.is_empty() {
         return None;
     }
@@ -104,7 +115,7 @@ pub(crate) fn lookup_peer_name(config: &PeerNetworkConfig, name: &str) -> Option
         };
         let mut address = config.gateway.octets();
         address[3] = last;
-        if let Ok(member) = load(config, Ipv4Addr::from(address))
+        if let Ok(member) = load(config, segments, Ipv4Addr::from(address))
             && member
                 .aliases
                 .iter()
@@ -133,6 +144,7 @@ pub(crate) struct BoundPeer {
 impl BoundPeer {
     pub(crate) fn bind(
         config: &PeerNetworkConfig,
+        segments: &[String],
         instance: Option<String>,
     ) -> anyhow::Result<Self> {
         crate::peer_protocol::validate_config(config)?;
@@ -168,6 +180,7 @@ impl BoundPeer {
             address: config.address,
             gateway: config.gateway,
             aliases: config.aliases.clone(),
+            segments: segments.to_vec(),
             endpoint,
             generation: *uuid::Uuid::new_v4().as_bytes(),
             instance,
@@ -211,7 +224,12 @@ impl PeerNetwork {
         {
             return member.clone();
         }
-        let member = load(&self.membership.config, address).ok();
+        let member = load(
+            &self.membership.config,
+            &self.membership.member.segments,
+            address,
+        )
+        .ok();
         self.cache.insert(address, (Instant::now(), member.clone()));
         member
     }
@@ -293,7 +311,12 @@ impl PeerNetwork {
                 // Receive identity must observe a replacement immediately:
                 // a cached old generation could accept a delayed packet
                 // after that sender has exited and its address is reused.
-                let member = load(&self.membership.config, source).ok();
+                let member = load(
+                    &self.membership.config,
+                    &self.membership.member.segments,
+                    source,
+                )
+                .ok();
                 if member.is_some_and(|m| packet[4..20] == m.generation) {
                     self.metrics.peer_received();
                     return Ok(Some(frame.to_vec()));
@@ -347,19 +370,19 @@ mod tests {
             ..one.clone()
         };
         let metrics = InterceptionMetrics::default();
-        let mut left = BoundPeer::bind(&one, Some("left".into()))
+        let mut left = BoundPeer::bind(&one, &[], Some("left".into()))
             .unwrap()
             .adopt(metrics.clone())
             .unwrap();
-        let mut right = BoundPeer::bind(&two, Some("right".into()))
+        let mut right = BoundPeer::bind(&two, &[], Some("right".into()))
             .unwrap()
             .adopt(metrics.clone())
             .unwrap();
         assert!(
-            BoundPeer::bind(&one, None).is_err(),
+            BoundPeer::bind(&one, &[], None).is_err(),
             "duplicate member address was admitted"
         );
-        assert_eq!(lookup_peer_name(&one, "two"), Some(two.address));
+        assert_eq!(lookup_peer_name(&one, &[], "two"), Some(two.address));
         let frame = arp(one.address, two.address);
         assert!(left.route(&frame));
         left.flush();
@@ -372,7 +395,7 @@ mod tests {
         );
         let old_generation = left.membership.member.generation;
         drop(left);
-        let mut left = BoundPeer::bind(&one, None)
+        let mut left = BoundPeer::bind(&one, &[], None)
             .unwrap()
             .adopt(metrics.clone())
             .unwrap();
@@ -401,7 +424,7 @@ mod tests {
             Some(frame)
         );
         drop(right);
-        assert!(load(&two, two.address).is_err());
-        assert!(lookup_peer_name(&one, "two").is_none());
+        assert!(load(&two, &[], two.address).is_err());
+        assert!(lookup_peer_name(&one, &[], "two").is_none());
     }
 }

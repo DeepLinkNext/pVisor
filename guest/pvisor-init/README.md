@@ -77,7 +77,9 @@ An explicit process contract with `process.user = None` instead preserves an
 absent `HOME`: the host has already selected its defaults and applied environment
 removals. Explicit identity selection and launches that omit the process contract
 retain the passwd default; container launches explicitly select their identity.
-PID 1 also replaces Linux's unset `(none)` hostname with a DNS-safe
+`GuestConfig.hostname` selects a single 1–63 byte DNS label in the guest
+UTS namespace. Invalid names fail launch validation. Without an override,
+PID 1 replaces Linux's unset `(none)` hostname with a DNS-safe
 `pvisor-<12 hex digits>` name derived from the guest boot ID, preserving any
 existing hostname. The fallback is distinct across cold boots and is never the
 reserved `localhost` name (which breaks MariaDB account bootstrap). A generated
@@ -253,6 +255,9 @@ loader paths, apply defaults, overlay explicit env, then remove the names in
 `SessionSpec.vm_inputs.env_unset`. Removed PATH/HOME/TMPDIR are not recreated by stage launch.
 `GuestConfig.mounts` declares additional shares, optionally populating an empty
 share from its image destination. Shares carry VMM tags, never host source paths.
+PID 1 initializes empty volumes before installing any of these shares. A nested
+volume therefore receives the image's files even under a parent bind mount;
+an existing nonempty volume keeps its own data.
 `source_file: true` instead binds the share's fixed ordinary `file` entry onto
 a regular guest target, creating a missing target but refusing symlink/directory
 targets. It cannot initialize a managed volume. The host must expose only the

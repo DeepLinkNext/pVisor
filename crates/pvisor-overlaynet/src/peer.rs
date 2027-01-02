@@ -36,6 +36,8 @@ struct Member {
     address: Ipv4Addr,
     gateway: Ipv4Addr,
     aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    segments: Vec<String>,
     mac: [u8; 6],
     generation: [u8; 16],
     instance: Option<String>,
@@ -54,7 +56,12 @@ struct Membership {
 
 impl Membership {
     fn lookup(&self, address: Ipv4Addr) -> anyhow::Result<Member> {
-        load_member(&self.root, self.member.gateway, address)
+        let member = load_member(&self.root, self.member.gateway, address)?;
+        ensure!(
+            crate::peer_protocol::share_segment(&self.member.segments, &member.segments),
+            "peer is not on a shared network segment"
+        );
+        Ok(member)
     }
 
     fn socket(&self, address: Ipv4Addr) -> PathBuf {
@@ -106,7 +113,11 @@ fn load_member(root: &Path, gateway: Ipv4Addr, address: Ipv4Addr) -> anyhow::Res
     Ok(record)
 }
 
-pub(crate) fn lookup_peer_name(config: &PeerNetworkConfig, name: &str) -> Option<Ipv4Addr> {
+pub(crate) fn lookup_peer_name(
+    config: &PeerNetworkConfig,
+    segments: &[String],
+    name: &str,
+) -> Option<Ipv4Addr> {
     if config.aliases.is_empty() {
         return None;
     }
@@ -125,6 +136,7 @@ pub(crate) fn lookup_peer_name(config: &PeerNetworkConfig, name: &str) -> Option
         bytes[3] = last;
         let address = Ipv4Addr::from(bytes);
         if let Ok(member) = load_member(&config.directory, config.gateway, address)
+            && crate::peer_protocol::share_segment(segments, &member.segments)
             && member
                 .aliases
                 .iter()
@@ -237,6 +249,7 @@ pub(crate) struct BoundPeer {
 impl BoundPeer {
     pub(crate) fn bind(
         config: &PeerNetworkConfig,
+        segments: &[String],
         instance: Option<String>,
     ) -> anyhow::Result<Self> {
         crate::peer_protocol::validate_config(config)?;
@@ -300,6 +313,7 @@ impl BoundPeer {
             address: config.address,
             gateway: config.gateway,
             aliases: config.aliases.clone(),
+            segments: segments.to_vec(),
             mac: VmNetworkConfig::guest_mac(config.address),
             generation: *uuid::Uuid::new_v4().as_bytes(),
             instance,
@@ -658,7 +672,7 @@ mod tests {
         #[case] sent: u64,
         #[case] dropped: u64,
     ) {
-        let mut network = BoundPeer::bind(&config(directory.path()), None)
+        let mut network = BoundPeer::bind(&config(directory.path()), &[], None)
             .unwrap()
             .adopt(InterceptionMetrics::default())
             .unwrap();
@@ -788,7 +802,7 @@ mod tests {
         directory: tempfile::TempDir,
     ) {
         let config = config(directory.path());
-        let bound = BoundPeer::bind(&config, None).unwrap();
+        let bound = BoundPeer::bind(&config, &[], None).unwrap();
         let slot = directory.path().join("11");
         let path = slot.join("net.sock");
         fs::rename(&path, slot.join("old.sock")).unwrap();

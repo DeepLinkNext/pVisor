@@ -73,6 +73,8 @@ fn whole_launch_validation_is_read_only_and_checks_every_sidecar_before_effects(
     assert_eq!(serde_json::to_value(&config).unwrap(), before);
     for mutate in [
         |c: &mut GuestConfig| c.argv.clear(),
+        |c: &mut GuestConfig| c.hostname = Some("bad\nhost".into()),
+        |c: &mut GuestConfig| c.hostname = Some("h".repeat(64)),
         |c: &mut GuestConfig| c.sidecars[0].argv[0].clear(),
         |c: &mut GuestConfig| {
             c.sidecars[0]

@@ -62,55 +62,6 @@ impl<T: Clone> Parsed<T> {
     }
 }
 
-// Normalize only declarations equivalent to the implicit, project-owned network.
-pub(super) fn default_network(
-    document: &mut serde_yaml::Value,
-    project: &str,
-) -> anyhow::Result<()> {
-    use serde_yaml::Value;
-    let empty = |v: &Value| v.is_null() || v.as_mapping().is_some_and(|m| m.is_empty());
-    if let Some(networks) = document.as_mapping_mut().and_then(|m| m.remove("networks")) {
-        let networks = networks
-            .as_mapping()
-            .context("expected project networks mapping")?;
-        for (key, definition) in networks {
-            ensure!(
-                key == "default",
-                "only the project default network is supported"
-            );
-            if !empty(definition) {
-                for (field, value) in definition.as_mapping().context("invalid default network")? {
-                    ensure!(
-                        match field.as_str() {
-                            Some("name") => value.as_str() == Some(&format!("{project}_default")),
-                            Some("ipam") => value.as_mapping().is_some_and(|m| m.is_empty()),
-                            _ => false,
-                        },
-                        "unsupported project default network setting: {field:?}"
-                    );
-                }
-            }
-        }
-    }
-    if let Some(services) = document.get_mut("services").and_then(Value::as_mapping_mut) {
-        for (key, service) in services {
-            if let Some(networks) = service.as_mapping_mut().and_then(|m| m.remove("networks")) {
-                let default_only = match networks {
-                    Value::Sequence(list) => list.len() == 1 && list[0] == "default",
-                    Value::Mapping(map) => map.len() == 1 && map.get("default").is_some_and(empty),
-                    _ => false,
-                };
-                ensure!(
-                    default_only,
-                    "service {:?}: only the project default network without options is supported",
-                    key.as_str().unwrap_or_default()
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn expose<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Vec::<serde_yaml::Value>::deserialize(d)?
         .into_iter()
@@ -133,14 +84,29 @@ pub(super) fn expose<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::
         .collect()
 }
 
-pub(super) fn ports<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Parsed<Port>>, D::Error> {
+#[derive(Clone, Debug)]
+pub(super) enum Publication {
+    Tcp(Port),
+    Udp,
+}
+
+impl Parsed<Publication> {
+    pub(super) fn tcp(&self) -> anyhow::Result<Port> {
+        match &self.value {
+            Publication::Tcp(port) => Ok(port.clone()),
+            Publication::Udp => bail!("UDP port publishing requires a UDP-capable runtime"),
+        }
+    }
+}
+
+pub(super) fn ports<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Parsed<Publication>>, D::Error> {
     Vec::<serde_yaml::Value>::deserialize(d)?
         .into_iter()
         .map(|value| port(value).map_err(D::Error::custom))
         .collect()
 }
 
-fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Port>> {
+fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Publication>> {
     fn number<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
         unsigned(d, "expected a decimal port number")?
             .ok_or_else(|| D::Error::custom("missing port"))
@@ -164,21 +130,86 @@ fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Port>> {
         other => {
             let mapping: Mapping = serde_yaml::from_value(other)?;
             ensure!(
-                mapping.protocol.as_deref().is_none_or(|p| p == "tcp"),
-                "only TCP port publishing is supported"
+                mapping
+                    .protocol
+                    .as_deref()
+                    .is_none_or(|p| matches!(p, "tcp" | "udp")),
+                "expected TCP or UDP port mapping"
             );
             ensure!(
                 mapping.mode.as_deref().is_none_or(|m| m == "ingress"),
                 "unsupported port publishing mode"
             );
-            match mapping.host_ip {
+            let mut text = match mapping.host_ip {
                 Some(host) => format!("{host}:{}:{}", mapping.published, mapping.target),
                 None if mapping.published == 0 => mapping.target.to_string(),
                 None => format!("{}:{}", mapping.published, mapping.target),
+            };
+            if mapping.protocol.as_deref() == Some("udp") {
+                text.push_str("/udp");
             }
+            text
         }
     };
-    Parsed::parse(text, parse_port_mapping)
+    Parsed::parse(text, |s| match s.strip_suffix("/udp") {
+        Some(raw) if !raw.contains('/') => parse_port_mapping(raw).map(|_| Publication::Udp),
+        _ => parse_port_mapping(s).map(Publication::Tcp),
+    })
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Deploy {
+    resources: Resources,
+    #[serde(rename = "placement")]
+    _placement: Option<Empty>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resources {
+    limits: Limits,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    memory: String,
+}
+
+impl Deploy {
+    pub(super) fn memory(self) -> anyhow::Result<Parsed<u32>> {
+        let spelling = self.resources.limits.memory;
+        let Some((whole, fraction)) = spelling.split_once('.') else {
+            return Parsed::parse(spelling, parse_memory_limit);
+        };
+        let split = fraction
+            .find(|c: char| !c.is_ascii_digit())
+            .context("expected memory suffix")?;
+        let (digits, unit) = fraction.split_at(split);
+        ensure!(
+            !whole.is_empty()
+                && whole.bytes().all(|c| c.is_ascii_digit())
+                && (1..=9).contains(&digits.len()),
+            "invalid deploy memory"
+        );
+        let scale = match unit.to_ascii_lowercase().as_str() {
+            "g" | "gb" | "gib" => 1u128 << 30,
+            "m" | "mb" | "mib" => 1u128 << 20,
+            "k" | "kb" | "kib" => 1u128 << 10,
+            _ => bail!("invalid deploy memory suffix"),
+        };
+        let bytes = format!("{whole}{digits}")
+            .parse::<u128>()?
+            .checked_mul(scale)
+            .context("deploy memory overflow")?
+            .div_ceil(10u128.pow(split as u32));
+        Parsed::parse(bytes.to_string(), parse_memory_limit)
+    }
 }
 
 pub(super) fn memory<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Parsed<u32>>, D::Error> {
@@ -223,25 +254,25 @@ impl TryFrom<serde_yaml::Value> for Volume {
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct VolumeOptions {}
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Mapping {
             #[serde(rename = "type")]
             kind: String,
-            source: String,
+            source: Option<String>,
             target: String,
             #[serde(default, deserialize_with = "boolean")]
             read_only: bool,
             bind: Option<Bind>,
-            volume: Option<VolumeOptions>,
+            volume: Option<Empty>,
         }
         let text = match value {
             serde_yaml::Value::String(text) => text,
             other => {
                 let mount: Mapping = serde_yaml::from_value(other)?;
                 ensure!(
-                    !mount.source.is_empty() && !mount.source.contains('\0'),
+                    mount
+                        .source
+                        .as_ref()
+                        .is_none_or(|s| !s.is_empty() && !s.contains('\0')),
                     "invalid mount source"
                 );
                 ensure!(
@@ -255,9 +286,13 @@ impl TryFrom<serde_yaml::Value> for Volume {
                             !mount.bind.is_some_and(|b| b.create_host_path),
                             "Compose bind mounts require an existing host path; create_host_path is unsupported"
                         );
-                        Source::Bind(mount.source.into())
+                        Source::Bind(mount.source.context("bind requires a source")?.into())
                     }
-                    "volume" if mount.bind.is_none() => Source::Named(mount.source),
+                    "volume" if mount.bind.is_none() => match mount.source {
+                        Some(key) => Source::Named(key),
+                        None if !mount.read_only => Source::Anonymous,
+                        None => bail!("anonymous volumes must be writable for initialization"),
+                    },
                     _ => bail!("expected a bind or named volume mount without driver options"),
                 };
                 return Ok(Self {
@@ -267,13 +302,22 @@ impl TryFrom<serde_yaml::Value> for Volume {
                 });
             }
         };
-        let (source, target, mode) = super::super::volumes::split_mount(&text)?;
+        let (mut source, target, mode) = super::super::volumes::split_mount(&text)?;
+        if let Source::Named(name) = &source
+            && let Some(relative) = name.strip_prefix("~/")
+        {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .context("Compose ~/ binds require an absolute HOME")?;
+            source = Source::Bind(home.join(relative.trim_start_matches('/')));
+        }
         ensure!(
             mode != "stage",
             "the pVisor Compose subset does not support :stage; use pvisor run -v HOST:GUEST:stage for staged writes. :ro and :rw do not stage changes"
         );
         Ok(Self {
-            source: source.context("Compose requires an explicit mount source")?,
+            source,
             target: target.into(),
             read_only: mode == "ro",
         })
@@ -287,6 +331,7 @@ impl serde::Serialize for Volume {
                 .to_str()
                 .ok_or_else(|| serde::ser::Error::custom("non-UTF-8 bind source"))?,
             Source::Named(name) => name,
+            Source::Anonymous => return self.target.serialize(serializer),
         };
         let mode = if self.read_only { "ro" } else { "rw" };
         serializer.serialize_str(&format!("{source}:{}:{mode}", self.target.display()))
@@ -297,7 +342,7 @@ impl Volume {
     pub(super) fn named(&self) -> Option<&str> {
         match &self.source {
             Source::Named(name) => Some(name),
-            Source::Bind(_) => None,
+            Source::Bind(_) | Source::Anonymous => None,
         }
     }
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 mod building;
 mod environment;
+pub(super) mod networks;
 mod operations;
 mod readiness;
 pub(super) use readiness::milliseconds;
@@ -32,6 +33,9 @@ pub enum ConfigFormat {
 /// Whether to resolve service environment files or use persisted containers.
 #[derive(Clone, Copy)]
 pub enum LoadMode {
+    /// Resolve configuration and local build inputs, including validated
+    /// declarations that this VM runtime cannot execute. See [`Project::check_runtime`].
+    Plan,
     /// Load all inputs for validation, building or new service admission.
     Admission,
     /// Use persisted service environments for existing containers only.
@@ -119,6 +123,8 @@ struct Document {
     _version: Option<String>,
     services: BTreeMap<String, Service>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    networks: BTreeMap<String, Option<networks::Bridge>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     volumes: BTreeMap<String, Option<volumes::Definition>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     secrets: BTreeMap<String, secrets::Definition>,
@@ -152,7 +158,25 @@ struct Service {
     secrets: Vec<String>,
     volumes: Vec<Volume>,
     #[serde(deserialize_with = "values::ports")]
-    ports: Vec<Parsed<Port>>,
+    ports: Vec<Parsed<values::Publication>>,
+    #[serde(
+        default,
+        deserialize_with = "networks::endpoints",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    networks: BTreeMap<String, Option<networks::Endpoint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cap_add: Vec<String>,
+    #[serde(deserialize_with = "pairs", skip_serializing_if = "BTreeMap::is_empty")]
+    sysctls: Environment,
+    #[serde(skip_serializing)]
+    deploy: Option<values::Deploy>,
     #[serde(
         deserialize_with = "values::expose",
         skip_serializing_if = "Vec::is_empty"
@@ -348,7 +372,7 @@ impl Project {
         env_files: &[PathBuf],
         mode: LoadMode,
     ) -> anyhow::Result<Self> {
-        let for_admission = matches!(mode, LoadMode::Admission);
+        let for_admission = !matches!(mode, LoadMode::Existing);
         let (file, mut variables) = environment::project(file, env_files)?;
         let base = file.parent().context("Compose file has no parent")?;
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
@@ -383,7 +407,6 @@ impl Project {
         };
         variables.insert("COMPOSE_PROJECT_NAME".into(), name.clone());
         expand_value(&mut value, &variables)?;
-        values::default_network(&mut value, &name)?;
         let mut document: Document = serde_yaml::from_value(value)
             .context("unsupported or invalid Compose configuration")?;
         ensure!(
@@ -391,6 +414,7 @@ impl Project {
             "Compose services must not be empty"
         );
         document.name = Some(name.clone());
+        document.resolve_networks(&name)?;
         for (key, definition) in &mut document.secrets {
             definition.resolve(&name, key, base)?;
         }
@@ -437,9 +461,53 @@ impl Project {
                 names.insert(container.to_ascii_lowercase()),
                 "duplicate container name"
             );
-            if let Some(platform) = &service.platform {
+            if let Some(platform) = &service.platform
+                && platform != "wasi/wasm"
+            {
                 canonical_platform(platform)?;
             }
+            if let Some(deploy) = service.deploy.take() {
+                let memory = deploy
+                    .memory()
+                    .with_context(|| format!("service {key}: deploy.resources.limits.memory"))?;
+                ensure!(
+                    service
+                        .mem_limit
+                        .as_ref()
+                        .is_none_or(|limit| limit.value() == memory.value()),
+                    "service {key}: conflicting mem_limit and deploy memory"
+                );
+                service.mem_limit.get_or_insert(memory);
+            }
+            if let Some(hostname) = &service.hostname {
+                ensure!(
+                    dns_name(hostname) && !hostname.contains('_'),
+                    "invalid service hostname: {hostname}"
+                );
+            }
+            ensure!(
+                service.network_mode.as_deref().is_none_or(|v| v == "host"),
+                "unsupported network_mode"
+            );
+            ensure!(
+                service.runtime.as_deref().is_none_or(valid_name),
+                "invalid service runtime"
+            );
+            ensure!(
+                service.cap_add.iter().all(|name| !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())),
+                "invalid capability name"
+            );
+            ensure!(
+                service
+                    .sysctls
+                    .iter()
+                    .all(|(name, value)| name.split('.').all(variable_name)
+                        && value.as_ref().is_some_and(|s| !s.contains('\0'))),
+                "invalid sysctl name or value"
+            );
             if let Some(healthcheck) = &service.healthcheck {
                 healthcheck.validate()?;
             }
@@ -447,8 +515,9 @@ impl Project {
                 service
                     .labels
                     .keys()
-                    .all(|key| !key.starts_with("com.docker.compose.")),
-                "com.docker.compose.* labels are reserved"
+                    .all(|key| !key.starts_with("com.docker.compose.")
+                        && !key.starts_with("io.pvisor.compose.")),
+                "com.docker.compose.* and io.pvisor.compose.* labels are reserved"
             );
             ensure!(
                 service.cpus != Some(0),
@@ -471,12 +540,12 @@ impl Project {
                 .collect();
             for variable in &service.unset_environment {
                 ensure!(
-                    variable_name(variable),
+                    environment_name(variable),
                     "invalid unset environment name: {variable}"
                 );
             }
             for (key, value) in std::mem::take(&mut service.environment) {
-                ensure!(variable_name(&key), "invalid environment name: {key}");
+                ensure!(environment_name(&key), "invalid environment name: {key}");
                 let value =
                     if service.resolved_environment || service.unset_environment.contains(&key) {
                         value
@@ -498,6 +567,7 @@ impl Project {
             let mut targets = BTreeSet::new();
             for volume in &mut service.volumes {
                 match &mut volume.source {
+                    Source::Anonymous => {}
                     Source::Bind(path) => {
                         *path = base.join(&*path);
                         ensure!(path.to_str().is_some(), "non-UTF-8 bind source");
@@ -519,7 +589,41 @@ impl Project {
             service_env_files_resolved: for_admission,
         };
         project.order(&[], true)?;
+        if matches!(mode, LoadMode::Admission) {
+            project.check_runtime()?;
+        }
         Ok(project)
+    }
+
+    /// Check whether the resolved service declarations have VM launch semantics.
+    /// Performs no I/O or image lookup. Fails before admission for host networking,
+    /// non-native runtimes, extra privileges, unsupported IPAM or UDP publishing.
+    pub fn check_runtime(&self) -> anyhow::Result<()> {
+        self.check_networks()?;
+        for (name, service) in &self.document.services {
+            ensure!(
+                service.network_mode.is_none(),
+                "service {name}: network_mode: host is not available in an isolated VM"
+            );
+            ensure!(
+                service.cap_add.is_empty(),
+                "service {name}: cap_add is not supported by the VM runtime"
+            );
+            ensure!(
+                service.sysctls.is_empty(),
+                "service {name}: sysctls are not supported by the VM runtime"
+            );
+            if let Some(runtime) = &service.runtime {
+                bail!("service {name}: unsupported runtime {runtime:?}");
+            }
+            if let Some(platform) = &service.platform {
+                require_native_platform(platform).with_context(|| format!("service {name}"))?;
+            }
+            for port in &service.ports {
+                port.tcp().with_context(|| format!("service {name}"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Validated project name; projects with this name share lifecycle in one store.
@@ -549,6 +653,7 @@ impl Project {
         let selected: BTreeSet<_> = self.order(services, true)?.into_iter().collect();
         let mut used = BTreeSet::new();
         let mut granted = BTreeSet::new();
+        let mut networks = BTreeSet::new();
         let mut value = serde_yaml::to_value(&self.document)?;
         for (name, service) in &self.document.services {
             if !selected.contains(name) {
@@ -560,6 +665,7 @@ impl Project {
             }
             used.extend(service.volumes.iter().filter_map(Volume::named));
             granted.extend(service.secrets.iter().map(String::as_str));
+            networks.extend(service.networks.keys().map(String::as_str));
             let output = &mut value["services"][name.as_str()];
             // Drop absent schema properties on the wire, not in config_hash.
             // Environment nulls are meaningful and must not be pruned recursively.
@@ -590,17 +696,20 @@ impl Project {
                 output["x-pvisor-unset-environment"] = serde_yaml::to_value(unset)?;
             }
         }
-        if !services.is_empty()
-            && let Some(map) = value
-                .get_mut("secrets")
-                .and_then(serde_yaml::Value::as_mapping_mut)
-        {
-            map.retain(|key, _| key.as_str().is_some_and(|key| granted.contains(key)));
-            if map.is_empty() {
-                value
-                    .as_mapping_mut()
-                    .context("invalid project")?
-                    .remove("secrets");
+        if !services.is_empty() {
+            for (section, keys) in [("secrets", granted), ("networks", networks)] {
+                if let Some(map) = value
+                    .get_mut(section)
+                    .and_then(serde_yaml::Value::as_mapping_mut)
+                {
+                    map.retain(|key, _| key.as_str().is_some_and(|key| keys.contains(key)));
+                    if map.is_empty() {
+                        value
+                            .as_mapping_mut()
+                            .context("invalid project")?
+                            .remove(section);
+                    }
+                }
             }
         }
         for (name, volume) in &self.document.volumes {
@@ -746,6 +855,7 @@ impl Project {
         services: &[String],
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<()> {
+        self.check_runtime()?;
         for name in self.order(services, false)? {
             let service = &self.document.services[&name];
             let Some(image) = &service.image else {
@@ -793,6 +903,7 @@ impl Project {
             self.service_env_files_resolved,
             "Compose up requires resolved service env files"
         );
+        self.check_runtime()?;
         let _lease = self.lease(store)?;
         self.up_locked(store, services, options, progress, cancelled)
     }
@@ -832,7 +943,7 @@ impl Project {
             if instance.state == "running" || completed_job {
                 started.push(instance);
             } else {
-                started.push(store.start(&instance.id)?);
+                started.push(self.start_member(store, &instance)?);
             }
         }
         if options.wait {
@@ -851,7 +962,7 @@ impl Project {
     pub fn start(&self, store: &Store, services: &[String]) -> anyhow::Result<Vec<Instance>> {
         let _lease = self.lease(store)?;
         let members = self.existing_members(store, services)?;
-        Self::start_existing(store, members, false)
+        self.start_existing(store, members, false)
     }
 
     /// Stop selected recorded members in reverse dependency order, retaining
@@ -875,7 +986,7 @@ impl Project {
         Ok(())
     }
 
-    /// Stop and remove project members, then remove the owned default network.
+    /// Stop and remove project members, then remove the project's owned networks.
     /// Orphans (services absent from this file) require remove_orphans=true.
     /// Images and host bind sources are never deleted. Named volumes survive
     /// unless remove_volumes is true and their name is declared in this file.
@@ -919,7 +1030,7 @@ impl Project {
         store.remove_project_network(&self.name)
     }
 
-    /// Tear down recorded containers and the owned default network for an explicit project.
+    /// Tear down recorded containers and owned networks for an explicit project.
     /// The caller supplies the recorded project name. Interrupted cleanup of
     /// authoritatively recorded retirements is retried. Volumes are retained.
     pub fn down_project_only(
@@ -972,6 +1083,10 @@ impl Project {
         let mut mounts = vec![];
         for volume in &service.volumes {
             let (source, named) = match &volume.source {
+                Source::Anonymous => {
+                    mounts.push(Mount::anonymous(volume.target.clone()));
+                    continue;
+                }
                 Source::Bind(path) => (
                     path.canonicalize().with_context(|| {
                         format!("service {name}: bind source must be an existing directory or ordinary file: {path:?}")
@@ -1016,7 +1131,11 @@ impl Project {
             cwd: service.working_dir.clone(),
             user: service.user.clone(),
             mounts,
-            ports: service.ports.iter().map(Parsed::value).collect(),
+            ports: service
+                .ports
+                .iter()
+                .map(Parsed::tcp)
+                .collect::<anyhow::Result<_>>()?,
             cpus: service.cpus.unwrap_or(defaults.cpus),
             memory_mib: service
                 .mem_limit
@@ -1029,7 +1148,7 @@ impl Project {
             interactive: service.stdin_open,
             tty: service.tty.then_some([24, 80]),
             network: true,
-            network_name: Some(format!("{}_default", self.name)),
+            network_name: None,
             ipv4_address: None,
             peers: None,
             labels: service
@@ -1052,6 +1171,7 @@ impl Project {
             no_healthcheck: false,
             branchable: false,
         };
+        self.apply_network(service, &mut config);
         for key in &service.secrets {
             secrets::attach(&mut config, key, &self.document.secrets[key])?;
         }
@@ -1127,6 +1247,12 @@ fn dns_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+}
+
+// Service variables go to execve, not through a shell. Keep interpolation
+// identifiers strict while permitting keys such as discovery.type.
+fn environment_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
 }
 
 fn variable_name(name: &str) -> bool {
@@ -1394,7 +1520,8 @@ volumes:
     }
 
     #[rstest::rstest]
-    #[case::anonymous("/data")]
+    #[case::anonymous_reserved("/proc/data")]
+    #[case::anonymous_traversal("/data/../secret")]
     #[case::reserved("cache:/proc/secret")]
     #[case::relative("cache:relative")]
     #[case::invalid_mode("cache:/data:bad")]

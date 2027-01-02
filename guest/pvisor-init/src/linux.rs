@@ -250,7 +250,7 @@ fn initialize_filesystems(config: &GuestConfig) -> io::Result<()> {
         mount_once(source, Path::new(target), kind, flags, options)?;
     }
     ensure_standard_stream_links(Path::new("/dev"))?;
-    let hostname = ensure_local_hostname()?;
+    let hostname = ensure_local_hostname(config.hostname.as_deref())?;
     ensure_etc_hosts_at(Path::new("/etc/hosts"), &hostname)?;
     Ok(())
 }
@@ -311,7 +311,7 @@ fn hostname_for_boot(boot_id: &str) -> io::Result<String> {
     Ok(format!("pvisor-{suffix}"))
 }
 
-fn ensure_local_hostname() -> io::Result<String> {
+fn ensure_local_hostname(requested: Option<&str>) -> io::Result<String> {
     // Never change the caller's host UTS namespace from an ordinary process.
     if unsafe { libc::getpid() } != 1 {
         return Err(io::Error::other(
@@ -324,12 +324,15 @@ fn ensure_local_hostname() -> io::Result<String> {
         .iter()
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
-    if default_hostname_needed(&bytes[..end]) {
+    if requested.is_some() || default_hostname_needed(&bytes[..end]) {
         // Linux's unset "(none)" is not a DNS hostname. libc name lookups can
         // retry FORMERR replies for seconds while HTTPServer binds its socket.
         // Do not use the reserved loopback name: MariaDB's bootstrap removes
         // root@hostname before setting the password for root@localhost.
-        let hostname = hostname_for_boot(&fs::read_to_string("/proc/sys/kernel/random/boot_id")?)?;
+        let hostname = match requested {
+            Some(name) => name.to_owned(),
+            None => hostname_for_boot(&fs::read_to_string("/proc/sys/kernel/random/boot_id")?)?,
+        };
         check(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
         return Ok(hostname);
     }

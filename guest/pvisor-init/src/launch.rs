@@ -32,6 +32,14 @@ fn guest_path_starts_with(path: &Path, prefix: &Path) -> bool {
 impl GuestValidation for GuestConfig {
     fn validate(&self) -> io::Result<()> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if let Some(name) = &self.hostname
+            && (!(1..=63).contains(&name.len())
+                || name.starts_with('-')
+                || name.ends_with('-')
+                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        {
+            return Err(invalid("invalid guest hostname"));
+        }
         if self.control_ready && !self.control {
             return Err(invalid(
                 "control readiness notification requires the vsock command adapter",

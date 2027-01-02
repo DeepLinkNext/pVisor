@@ -21,34 +21,21 @@ struct Plan {
 }
 
 impl Project {
-    pub(super) fn ensure_network(&self, store: &Store) -> anyhow::Result<()> {
-        let name = format!("{}_default", self.name);
-        if let Some(network) = store
-            .networks()?
-            .into_iter()
-            .find(|network| network.name == name)
-        {
-            ensure!(
-                network.compose_project.as_deref() == Some(&self.name),
-                "default network belongs to another owner"
-            );
-        } else {
-            store.create_project_network(
-                NetworkCreate {
-                    name,
-                    subnet: None,
-                    gateway: None,
-                },
-                Some(&self.name),
-            )?;
-        }
-        Ok(())
-    }
-
     pub(super) fn config_hash(&self, service: &str) -> anyhow::Result<String> {
         let mut definition = self.document.services[service].clone();
         // A build definition is an image producer, not a runtime configuration.
         definition.build = None;
+        // Keep the existing default-network identity across upgrades. Moving
+        // to or from a segmented network changes the admitted packet policy.
+        if self.segmented() {
+            definition
+                .labels
+                .insert(networks::GROUPS.into(), "segmented".into());
+        } else if definition.networks.len() == 1
+            && matches!(definition.networks.get("default"), Some(None))
+        {
+            definition.networks.clear();
+        }
         let volumes: BTreeMap<_, _> = definition
             .volumes
             .iter()
@@ -203,13 +190,18 @@ impl Project {
             .collect();
         self.ensure_volumes(store, &creating)?;
         let mut prepared = vec![];
+        // Reserve fixed addresses before automatic allocation; restore the
+        // dependency order before stopping or starting any container.
+        let mut admissions = resolved.into_iter().enumerate().collect::<Vec<_>>();
+        admissions
+            .sort_by_key(|(_, plan)| self.document.services[&plan.service].static_ip().is_none());
         // Admit every candidate before stopping any previous service. Failure
         // retains pending members for retry/down; no old workload is removed.
-        for plan in resolved {
+        for (position, plan) in admissions {
             if !plan.replace
                 && let Some(previous) = plan.previous.clone()
             {
-                prepared.push((plan, previous));
+                prepared.push((position, plan, previous));
                 continue;
             }
             let mut config = self.create_request(&plan.service, store, &plan.image)?;
@@ -217,13 +209,26 @@ impl Project {
             if let Some(previous) = &plan.previous {
                 config.name = Some(format!("compose-pending-{}", uuid()));
                 for mount in &previous.config.mounts {
-                    if mount
+                    if !mount
                         .volume
                         .as_deref()
                         .is_some_and(|name| name.starts_with("anonymous:"))
-                        && !config.mounts.iter().any(|new| new.target == mount.target)
                     {
-                        config.mounts.push(mount.clone());
+                        continue;
+                    }
+                    match config
+                        .mounts
+                        .iter_mut()
+                        .find(|new| new.target == mount.target)
+                    {
+                        Some(new) if new.volume.as_deref() == Some("anonymous:") => {
+                            *new = mount.clone()
+                        }
+                        Some(_) => {}
+                        None if plan.image.volumes.contains(&mount.target) => {
+                            config.mounts.push(mount.clone())
+                        }
+                        None => {}
                     }
                 }
             }
@@ -238,10 +243,11 @@ impl Project {
                 }),
                 Some(plan.image.clone()),
             )?;
-            prepared.push((plan, instance));
+            prepared.push((position, plan, instance));
         }
+        prepared.sort_by_key(|(position, _, _)| *position);
         let mut ready = vec![];
-        for (plan, instance) in prepared {
+        for (_, plan, instance) in prepared {
             if plan.replace {
                 let previous = plan.previous.as_ref().unwrap();
                 store.stop(
@@ -315,14 +321,14 @@ impl Project {
         }
         // Keep the admitted candidate's IP while assigning final DNS names.
         let mut config = candidate.config.clone();
-        config.ipv4_address = config.peers.as_ref().map(|peer| peer.address);
-        config.peers = None;
+        let reservation = config.peers.take().map(|peer| peer.address);
         config.name = Some(name.clone());
         store.assign_network_excluding(
             &mut config,
             name,
             Some(service),
             &[previous_id, &candidate.id],
+            reservation,
         )?;
         let mut session = store.selected_session(&candidate)?;
         ensure!(

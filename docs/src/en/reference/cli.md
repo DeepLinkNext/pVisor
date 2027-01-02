@@ -313,7 +313,7 @@ pvisor compose run --rm web python --version
 pvisor compose restart web
 ```
 
-`logs --tail N` selects N lines per stream. Add `-f` to keep following;
+`logs --tail N` selects N lines per container across both output streams. Add `-f` to keep following;
 `--tail 0 -f` shows only new output. Timestamps are UTC observations by the
 host, not guest event times. Unindexed history shows `[unknown]`.
 `--tail all` selects the full history. Both `logs` and foreground `up`
@@ -342,6 +342,20 @@ a missing file, and `{path: literal.env, format: raw}` preserves quotes and
 dollar signs. `${COMPOSE_PROJECT_NAME}` in a service uses the selected project
 name, including a `-p` override.
 
+Use `pvisor compose config -q --check-runtime` before deployment. Plain
+`config` and `build --check` validate inputs, not execution support. The
+runtime check also rejects host networking, UDP publishing, added capabilities,
+sysctls and alternate runtimes such as WasmEdge. It does not pull images,
+start services or verify readiness.
+
+`config --networks` lists logical networks. One named bridge accepts a private
+IPv4 `/24` subnet and static service addresses. Multiple networks share one
+interface and one IP per VM. Only peers with a common segment can resolve
+each other or exchange packets. Per-network IPAM is unavailable in this mode.
+Use `pvisor compose port web 8080` or `compose ps` to see active TCP bindings.
+`hostname` sets the guest hostname. `deploy.resources.limits.memory` sets
+guest RAM, including fractional sizes such as `1.5G`.
+
 `networks: [default]` uses the project network. `expose` declares internal
 TCP ports without publishing them on the host. `secrets: [key]` grants a
 service read-only access at `/run/secrets/key` to the ordinary file from
@@ -351,11 +365,16 @@ filesystem. Custom targets, ownership and modes are not supported.
 
 `pvisor compose config --format json web` exports the resolved service, its
 dependencies and their named volumes. Use `config --volumes` to list declared
-volume keys or `config --networks` to see the default network. Exports use
+volume keys. Exports use
 pVisor's reloadable model. TCP ports accept numbers and long mappings such as
 `{target: 8000, published: 8080, host_ip: 127.0.0.1}`. Long mounts require
-`type: bind` or `type: volume`, `source` and `target`; `read_only` is optional.
-Bind sources must exist. Automatic host path creation is unsupported.
+`type: bind` or `type: volume` and `target`; `read_only` is optional.
+`/data` or a writable volume without `source` requests an anonymous volume,
+reused by target during recreation. For example, with both `./frontend:/project`
+and `/project/node_modules`, pVisor seeds the empty volume from the image's
+`/project/node_modules` before mounting the host source. Nonempty volumes
+keep their contents. Bind sources must exist; `~/` uses the
+invoking user's home. Automatic host path creation is unsupported.
 
 For a service with `build: ./web`, paths start at the Compose file directory.
 Without `build.dockerfile`, pVisor looks for `Dockerfile`, then `Containerfile`
@@ -377,6 +396,11 @@ Repeat `--build-arg NAME[=VALUE]` to override `build.args` for every selected
 build. The last value wins. `NAME=` sets an empty value; `NAME` forwards
 that host variable if set. Overrides do not change Compose interpolation or
 persist for future builds. Run `compose up -d --no-build` to use the built images.
+
+If a dependency download exceeds the default 300 seconds, run
+`pvisor compose build --timeout 900 web`. The positive integer timeout applies
+to each `RUN` in seconds, including VM startup. It conflicts with `--check`
+and does not change the default for later `compose up --build` calls.
 
 In `build.args`, `environment` and `labels` mappings, `PORT: 8000` and
 `DEBUG: false` become the strings `8000` and `false`. Quote version numbers
@@ -511,6 +535,10 @@ Progress on stderr shows the stage name and step number. Only the target
 Unrelated stages do not pull images or run commands. A variable in `COPY --from`
 keeps all earlier stages. Skipping stages never renumbers numeric references.
 Simple terminated heredocs in skipped stages are recognized, not executed.
+Selected stages support `RUN <<END sh` and `RUN <<END bash` in the guest.
+`COPY --link` requires one source and a fresh destination with no symlink
+traversal. The image stays flat. `--check` accepts a `wasi/wasm` scratch output
+without RUN but cannot establish WASI publication or runtime support.
 `RUN --mount=type=cache,target=/path` shares a private directory between
 steps in one build. Its contents are not included in the image or checkpoints.
 Do not rely on the cache being populated.
@@ -543,8 +571,8 @@ filesystem/configuration checkpoints. Cache hits skip VM launch for that RUN.
 `--no-cache` bypasses cache reads and refreshes successful checkpoints. Use
 `pvisor builder prune` to remove eligible checkpoints.
 
-This is a Docker build subset: remote/stdin contexts, ADD, ONBUILD, heredoc
-execution, non-cache RUN mounts, external-image COPY,
+This is a Docker build subset: remote/stdin contexts, ADD, ONBUILD, implicit
+heredoc interpreters, non-cache RUN mounts, external-image COPY,
 extended substitutions, foreign execution, device nodes and file capabilities
 are rejected. COPY sources cannot traverse symlinks. OCI registry push, Docker archive output
 and multi-platform builds are not implemented. Apple Silicon/HVF has native

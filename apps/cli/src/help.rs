@@ -480,6 +480,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "compose down" => &["", "--remove-orphans"],
         "compose exec" => &["web sh", "-T web printenv PATH"],
         "compose logs" => &["", "--tail 50 --timestamps -f web"],
+        "compose port" => &["web 8080"],
         "compose ps" => &["-a", "-q web"],
         "compose pull" => &["", "web db"],
         "compose restart" => &["web", "-t 30 web db"],

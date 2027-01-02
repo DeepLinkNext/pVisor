@@ -969,7 +969,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "compose",
-            "build config down exec help logs ps pull restart run start stop up",
+            "build config down exec help logs port ps pull restart run start stop up",
         ),
         (
             "container",
