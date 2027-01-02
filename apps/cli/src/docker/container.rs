@@ -33,6 +33,7 @@ pub(super) fn exec(args: Exec, grouped: bool) -> anyhow::Result<i32> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             use crate::session::stage_source::{MountHint, resolve};
+            use std::io::IsTerminal;
             ensure!(
                 args.env.is_empty()
                     && args.env_files.is_empty()
@@ -42,7 +43,7 @@ pub(super) fn exec(args: Exec, grouped: bool) -> anyhow::Result<i32> {
                 "historical exec supports --name, -i and -t only; it uses the pinned image, original user and working directory"
             );
             ensure!(
-                !args.tty || args.interactive && unsafe { libc::isatty(0) } == 1,
+                !args.tty || args.interactive && io::stdin().is_terminal(),
                 "historical exec -t requires -i and a terminal"
             );
             let store = Store::discover()?;
