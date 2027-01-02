@@ -429,6 +429,20 @@ func (e *engine) echoReady() {
 	e.want(0, "", "exec", e.name, "sh", "-c", `for i in $(seq 1 80); do grep -q ':1F90 ' /proc/net/tcp && exit 0; sleep 0.05; done; exit 1`)
 }
 
+// Limit publication to host loopback, but listen on the guest NIC.
+func (e *engine) startEcho(addresses ...string) {
+	e.t.Helper()
+	const guest = "172.24.71.11"
+	e.want(0, "", "network", "create", "--subnet", "172.24.71.0/24", "echo-net")
+	args := []string{"run", "-d", "--name", e.name, "--network", "echo-net", "--ip", guest}
+	for _, address := range addresses {
+		args = append(args, "-p", address+":8080")
+	}
+	args = append(args, e.image, "busybox", "nc", "-lk", "-s", guest, "-p", "8080", "-e", "cat")
+	e.want(0, "", args...)
+	e.echoReady()
+}
+
 func (e *engine) echo(address, payload string) {
 	e.t.Helper()
 	client, err := net.DialTimeout("tcp4", address, time.Second)
@@ -455,9 +469,18 @@ func (e *engine) echo(address, payload string) {
 // Explicit stop/start replaces unsupported restart/policy commands.
 func TestPublishedPortSurvivesRestartAndIsReleased(t *testing.T) {
 	e := newEngine(t)
-	e.want(0, "", "run", "-d", "--name", e.name, "-p", "127.0.0.1:0:8080", e.image, "busybox", "nc", "-lk", "-s", "127.0.0.1", "-p", "8080", "-e", "cat")
-	e.echoReady()
-	address := e.publishedAddress()
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := probe.Addr().String()
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.startEcho(address)
+	if actual := e.publishedAddress(); actual != address {
+		t.Fatalf("expected fixed publication %s, got %s", address, actual)
+	}
 	e.echo(address, "before restart")
 	e.want(0, "", "stop", "-t", "1", e.name)
 	listener, err := net.Listen("tcp4", address)
@@ -479,13 +502,32 @@ func TestPublishedPortSurvivesRestartAndIsReleased(t *testing.T) {
 	listener.Close()
 }
 
+func TestDynamicPortReallocatedWhenOldAddressIsBusy(t *testing.T) {
+	e := newEngine(t)
+	e.startEcho("127.0.0.1:0")
+	address := e.publishedAddress()
+	e.echo(address, "before restart")
+	e.want(0, "", "stop", "-t", "1", e.name)
+	occupied, err := net.Listen("tcp4", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	e.want(0, "", "start", e.name)
+	e.echoReady()
+	next := e.publishedAddress()
+	if next == address {
+		t.Fatalf("reused occupied address %s", address)
+	}
+	e.echo(next, "after restart")
+}
+
 // Source: system/500-networking.bats (localhost port conflict preserves first owner).
 func TestPublishedPortConflictPreservesOwner(t *testing.T) {
 	e := newEngine(t)
 	second := e.name + "-conflict"
 	t.Cleanup(func() { e.cleanup(second) })
-	e.want(0, "", "run", "-d", "--name", e.name, "-p", "127.0.0.1:0:8080", e.image, "busybox", "nc", "-lk", "-s", "127.0.0.1", "-p", "8080", "-e", "cat")
-	e.echoReady()
+	e.startEcho("127.0.0.1:0")
 	address := e.publishedAddress()
 	// Docker-style engine startup failures use 125; Podman's source expects 126.
 	_, stderr := e.want(125, "", "run", "-d", "--name", second, "-p", address+":8080", e.image, "sleep", "300")
@@ -499,8 +541,7 @@ func TestPublishedPortConflictPreservesOwner(t *testing.T) {
 // Source: system/500-networking.bats (multiple published ports).
 func TestMultiplePublishedPortsReachSameGuestService(t *testing.T) {
 	e := newEngine(t)
-	e.want(0, "", "run", "-d", "--name", e.name, "-p", "127.0.0.1:0:8080", "-p", "127.0.0.1:0:8080", e.image, "busybox", "nc", "-lk", "-s", "127.0.0.1", "-p", "8080", "-e", "cat")
-	e.echoReady()
+	e.startEcho("127.0.0.1:0", "127.0.0.1:0")
 	out, _ := e.want(0, "", "ps")
 	matches := regexp.MustCompile(`127\.0\.0\.1:([1-9][0-9]*)->8080/tcp`).FindAllStringSubmatch(out, -1)
 	if len(matches) != 2 || matches[0][1] == matches[1][1] {
