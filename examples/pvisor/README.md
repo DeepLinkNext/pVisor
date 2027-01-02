@@ -52,7 +52,8 @@ mise run examples -- 03-network-isolation
 Gitea/PostgreSQL、Nginx/Grafana、Nextcloud、MinIO、SeaweedFS、Celery/Flower、
 CouchDB、RabbitMQ 和 Prometheus/Grafana 镜像执行 HTTP/API、WebDAV、S3、
 后台队列、文档/消息/指标与持久化验收。
-原始上游配置校验和针对 pVisor 子集改编的部署分别记录，失败不会静默跳过。
+原始 Awesome Compose 项目另有[隔离部署验收](08-compose-apps/README.md#部署原始-awesome-compose-项目)，
+按应用响应和清理结果计分，不混入配置预检或改编部署。
 需要 Linux/KVM、CLI/固件和镜像仓库网络；独立运行，不加入默认示例集合。
 
 ## 真实 Agent 轨迹回放

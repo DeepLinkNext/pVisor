@@ -27,6 +27,7 @@ def unpack(archive, root):
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source.extractfile(entry).read())
+                target.chmod(0o755 if entry.mode & 0o111 else 0o644)
 
 
 def measure(root, binary, reference):
