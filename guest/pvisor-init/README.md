@@ -77,7 +77,9 @@ An explicit process contract with `process.user = None` instead preserves an
 absent `HOME`: the host has already selected its defaults and applied environment
 removals. Explicit identity selection and launches that omit the process contract
 retain the passwd default; container launches explicitly select their identity.
-PID 1 also replaces Linux's unset `(none)` hostname with a DNS-safe
+`GuestConfig.hostname` selects a single 1–63 byte DNS label in the guest
+UTS namespace. Invalid names fail launch validation. Without an override,
+PID 1 replaces Linux's unset `(none)` hostname with a DNS-safe
 `pvisor-<12 hex digits>` name derived from the guest boot ID, preserving any
 existing hostname. The fallback is distinct across cold boots and is never the
 reserved `localhost` name (which breaks MariaDB account bootstrap). A generated
