@@ -5,6 +5,13 @@ use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 fn main() -> io::Result<()> {
     let root = Path::new("/pvisor-stage");
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode != "verify" {
+        let metadata = fs::metadata(root)?;
+        assert_eq!(
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (1_234_567_890, 6789)
+        );
+    }
     let count = std::env::args()
         .nth(2)
         .unwrap_or_default()

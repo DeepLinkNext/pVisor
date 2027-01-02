@@ -95,6 +95,8 @@ fn writable_stage(target: &std::path::Path, barrier: &mut Option<fs::File>) -> i
             "lowerdir=/.pvisor-lower,upperdir=/.pvisor-wal/upper,workdir=/.pvisor-wal/work,userxattr",
         ),
     )?;
+    // Mount probes create and remove temporary names. Do not expose their mtime.
+    fs::File::open(target)?.set_modified(attrs.modified()?)?;
     // Only the merged view and PID 1's private sync descriptor survive.
     for name in [c"/.pvisor-lower", c"/.pvisor-wal"] {
         // SAFETY: each static C string is NUL-terminated and valid throughout umount2.

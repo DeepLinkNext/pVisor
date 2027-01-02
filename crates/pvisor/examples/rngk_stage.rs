@@ -79,6 +79,9 @@ fn main() -> anyhow::Result<()> {
         fs::write(lower.join("removed"), b"private")?;
         fs::write(lower.join("cache/old"), b"private")?;
         symlink("version", lower.join("current"))?;
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::new(1_234_567_890, 6789);
+        fs::File::open(&lower)?.set_modified(modified)?;
+        fs::File::open(&upper)?.set_modified(modified)?;
         let core =
             OverlayCore::open_existing(vec![lower.clone()], upper.clone(), None, vec![], None)?;
         let mut store = LsmStage::create_segmented(dir)?;
