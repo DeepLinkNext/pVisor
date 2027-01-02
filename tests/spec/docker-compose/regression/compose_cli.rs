@@ -17,6 +17,7 @@ fn call_env(directory: &Path, args: &[&str], environment: &[(&str, &str)]) -> Ou
         .env_remove("COMPOSE_ENV_FILES")
         .env_remove("COMPOSE_DISABLE_ENV_FILE")
         .env_remove("COMPOSE_PATH_SEPARATOR")
+        .env_remove("COMPOSE_PROFILES")
         .env_remove("PVISOR_COMPOSE_TEST_TAG")
         .env_remove("PVISOR_COMPOSE_CHILD_TAG")
         .env_remove("PVISOR_IMAGE_STORE")
@@ -26,6 +27,352 @@ fn call_env(directory: &Path, args: &[&str], environment: &[(&str, &str)]) -> Ou
         .args(args)
         .output()
         .unwrap()
+}
+
+#[test]
+fn compose_overrides_merge_by_resource_and_keep_the_base_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("base/src")).unwrap();
+    fs::write(dir.join("base/src/Dockerfile"), "FROM scratch\n").unwrap();
+    fs::write(
+        dir.join("base/base.yml"),
+        r#"
+name: original
+services:
+  api:
+    build: ./src
+    command: [echo, base]
+    entrypoint: [sh, -c]
+    environment: [KEEP=1, CHANGE=old]
+    volumes: ["./old:/app:ro"]
+    ports: ["8080:80", "8443:443"]
+    healthcheck: {test: [CMD, "false"], retries: 2}
+    depends_on: [db]
+  db: {image: db}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dev.yml"),
+        r#"
+name: changed
+services:
+  api:
+    build: {args: {VERSION: "${COMPOSE_PROJECT_NAME}"}}
+    command: [sleep, "9"]
+    entrypoint: []
+    environment: {CHANGE: new}
+    volumes: ["./src:/app"]
+    ports: [{published: "8080", target: 80}, "8081:80"]
+    healthcheck: {test: [CMD, "true"]}
+    depends_on: {db: {condition: service_started}}
+"#,
+    )
+    .unwrap();
+    let result = call(
+        dir,
+        &[
+            "compose",
+            "-f",
+            "base/base.yml",
+            "-f",
+            "dev.yml",
+            "config",
+            "--format",
+            "json",
+            "--check-local",
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let api = &doc["services"]["api"];
+    assert_eq!(api["build"]["args"]["VERSION"], "changed");
+    assert_eq!(
+        api["environment"],
+        serde_json::json!({"KEEP":"1","CHANGE":"new"})
+    );
+    assert_eq!(api["command"], serde_json::json!(["sleep", "9"]));
+    assert_eq!(api["entrypoint"], serde_json::json!([]));
+    assert_eq!(
+        api["healthcheck"]["test"],
+        serde_json::json!(["CMD", "true"])
+    );
+    assert_eq!(api["healthcheck"]["retries"], 2);
+    assert_eq!(api["ports"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        api["volumes"],
+        serde_json::json!([format!(
+            "{}/base/./src:/app:rw",
+            dir.canonicalize().unwrap().display()
+        )])
+    );
+    assert!(!dir.join("store").exists());
+}
+
+#[test]
+fn compose_profiles_activate_only_selected_services_and_dependencies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("compose.yaml"),
+        r#"
+name: selection
+services:
+  app: {image: app}
+  cache: {image: cache, profiles: [dev]}
+  test: {image: test, profiles: [dev, ci], depends_on: [cache]}
+  other: {image: other, profiles: [ops], env_file: absent}
+"#,
+    )
+    .unwrap();
+    let list = ["compose", "config", "--services"];
+    assert_eq!(call(dir, &list).stdout, b"app\n");
+    assert_eq!(
+        call(dir, &["compose", "config", "--profiles"]).stdout,
+        b"ci\ndev\nops\n"
+    );
+    assert_eq!(
+        call_env(dir, &list, &[("COMPOSE_PROFILES", "ci,dev")]).stdout,
+        b"app\ncache\ntest\n"
+    );
+    assert_eq!(
+        call(dir, &["compose", "config", "--services", "test"]).stdout,
+        b"cache\ntest\n"
+    );
+    let missing = call(dir, &["compose", "--profile", "ci", "config", "-q"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("disabled by profiles"));
+    let all = call(dir, &["compose", "--profile", "*", "config", "-q"]);
+    assert!(!all.status.success());
+    assert!(String::from_utf8_lossy(&all.stderr).contains("absent"));
+    assert!(!dir.join("store").exists());
+}
+
+#[test]
+fn build_secret_preflight_requires_grants_and_excludes_context_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("compose.yaml");
+    let recipe = dir.join("Dockerfile");
+    let grant = dir.join("auth");
+    let config = |grants: &str| {
+        fs::write(
+            &file,
+            format!(
+                "name: private\nservices:\n  app:\n    build:\n      context: .\n      secrets: {grants}\nsecrets:\n  key: {{file: ./auth}}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let check = || call(dir, &["compose", "build", "--check"]);
+    fs::write(
+        &recipe,
+        "FROM scratch\nRUN --mount=type=secret,id=token,required=true true\n",
+    )
+    .unwrap();
+    config("[]");
+    let absent = check();
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("required build secret token"));
+    config("[{source: key, target: token}]");
+    let model = call(dir, &["compose", "config", "--format", "json", "app"]);
+    assert!(model.status.success(), "{model:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&model.stdout).unwrap();
+    assert!(
+        doc["secrets"]["key"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("/auth")
+    );
+    assert!(!check().status.success());
+    fs::write(dir.join("original"), "inert-marker").unwrap();
+    std::os::unix::fs::symlink("original", &grant).unwrap();
+    assert!(!check().status.success());
+    fs::remove_file(&grant).unwrap();
+    fs::hard_link(dir.join("original"), &grant).unwrap();
+    assert!(check().status.success());
+    fs::write(&recipe, "FROM scratch\nCOPY original /leak\n").unwrap();
+    let hidden = check();
+    assert!(!hidden.status.success());
+    assert!(String::from_utf8_lossy(&hidden.stderr).contains("missing or excluded"));
+    let standalone = call(
+        dir,
+        &["build", "--check", "--secret", "id=token,src=auth", "."],
+    );
+    assert!(!standalone.status.success());
+    assert!(String::from_utf8_lossy(&standalone.stderr).contains("missing or excluded"));
+    config("[key, key]");
+    assert!(!call(dir, &["compose", "config", "-q"]).status.success());
+    assert!(!dir.join("store").exists());
+    assert!(!dir.join("sessions").exists());
+}
+
+#[test]
+fn compose_never_policy_and_quiet_build_do_not_contact_a_registry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/Dockerfile"), "FROM scratch\nCMD [\"/app\"]\n").unwrap();
+    fs::write(
+        dir.join("compose.yaml"),
+        r#"
+name: pulls
+services:
+  app: {image: example:local, build: ./src, pull_policy: build}
+  offline: {image: example.invalid/offline:1, pull_policy: never}
+"#,
+    )
+    .unwrap();
+    let quiet = call(dir, &["compose", "build", "-q"]);
+    assert!(
+        quiet.status.success() && quiet.stdout.is_empty() && quiet.stderr.is_empty(),
+        "{quiet:?}"
+    );
+    assert!(call(dir, &["compose", "pull"]).status.success());
+    let absent = call(dir, &["compose", "up", "-d", "offline"]);
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("pull_policy prevents pulling"));
+    assert!(call(dir, &["ps", "-aq"]).stdout.is_empty());
+}
+
+#[test]
+fn compose_inline_build_round_trips_and_failed_rebuild_keeps_both_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("context")).unwrap();
+    let file = root.join("compose.yaml");
+    fs::write(
+        &file,
+        r#"
+name: inline
+services:
+  api:
+    image: demo:local
+    build:
+      context: ./context
+      tags: [demo:extra]
+      labels: [source=compose]
+      pull: true
+      no_cache: "true"
+      args: {VALUE: hello}
+      dockerfile_inline: |
+        FROM scratch
+        ARG VALUE
+        ENV SAVED=$$VALUE
+        LABEL source=dockerfile
+        CMD ["/tagged"]
+"#,
+    )
+    .unwrap();
+    let output = call(root, &["compose", "config", "--format", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let model: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let build = &model["services"]["api"]["build"];
+    assert_eq!(build["no_cache"], true);
+    assert_eq!(build["pull"], true);
+    assert_eq!(build["tags"][0], "demo:extra");
+    assert!(
+        build["dockerfile_inline"]
+            .as_str()
+            .unwrap()
+            .contains("$$VALUE")
+    );
+    fs::write(&file, &output.stdout).unwrap();
+    let result = call(root, &["compose", "build", "--check"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(!root.join("store").exists());
+    let built = call(root, &["compose", "build"]);
+    assert!(built.status.success(), "{built:?}");
+    let inspect = |name| {
+        let out = call(root, &["image", "inspect", name]);
+        assert!(out.status.success(), "{out:?}");
+        let image: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(image[0]["Config"]["Labels"]["source"], "compose");
+        assert!(
+            image[0]["Config"]["Env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "SAVED=hello")
+        );
+        image[0]["Id"].as_str().unwrap().to_string()
+    };
+    let id = inspect("demo:local");
+    assert_eq!(inspect("demo:extra"), id);
+    let mut invalid = model;
+    invalid["services"]["api"]["build"]["dockerfile_inline"] = "FROM scratch\nINVALID".into();
+    fs::write(&file, invalid.to_string()).unwrap();
+    let error = call(root, &["compose", "build"]);
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("dockerfile_inline"));
+    assert_eq!(inspect("demo:local"), id);
+    assert_eq!(inspect("demo:extra"), id);
+    invalid["services"]["api"]["build"]["dockerfile"] = "Dockerfile".into();
+    fs::write(&file, invalid.to_string()).unwrap();
+    let conflict = call(root, &["compose", "config", "-q"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("mutually exclusive"));
+}
+
+#[test]
+fn compose_local_checks_follow_selection_and_do_not_allocate_resources() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("compose.yaml"),
+        r#"
+name: preflight
+services:
+  web: {image: web, depends_on: [db], volumes: ["./site:/site:ro"]}
+  db: {image: db, volumes: [data:/data], secrets: [key]}
+  other: {build: ./absent}
+volumes: {data: {}}
+secrets: {key: {file: ./key}}
+"#,
+    )
+    .unwrap();
+    let check = ["compose", "config", "--check-local", "-q", "web"];
+    assert!(
+        call(dir, &["compose", "config", "--check-runtime", "-q"])
+            .status
+            .success()
+    );
+    let missing = call(dir, &check);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("service db"));
+    fs::write(dir.join("key"), "test fixture").unwrap();
+    let missing = call(dir, &check);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("service web"));
+    fs::create_dir(dir.join("site")).unwrap();
+    assert!(call(dir, &check).status.success());
+    let all = call(dir, &["compose", "config", "-q", "--check-local"]);
+    assert!(!all.status.success());
+    assert!(String::from_utf8_lossy(&all.stderr).contains("service other"));
+    assert!(!dir.join("store").exists());
+    assert!(!dir.join("sessions").exists());
+}
+
+#[rstest::rstest]
+#[case::command("command: [sleep, 60]", "command[1]")]
+#[case::entrypoint("entrypoint: [sh, -c, null]", "entrypoint[2]")]
+#[case::healthcheck("healthcheck: {test: [CMD, true]}", "healthcheck.test[1]")]
+fn compose_argument_errors_identify_service_and_field(#[case] field: &str, #[case] path: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("compose.yaml"),
+        format!("name: check\nservices:\n  worker:\n    image: app\n    {field}\n"),
+    )
+    .unwrap();
+    let output = call(dir.path(), &["compose", "config", "-q"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(&format!("services.worker.{path} must be a string")),
+        "{error}"
+    );
+    assert!(!dir.path().join("store").exists());
 }
 
 #[test]

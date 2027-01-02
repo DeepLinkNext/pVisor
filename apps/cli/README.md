@@ -962,7 +962,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | Command | Implemented options |
 | --- | --- |
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
-| `build` | Local context, `--check`, `-f`, `--ignorefile`, `--format oci/docker`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
+| `build` | Local context, `--check`, `-f FILE` or `-f -`, `--ignorefile`, `--format oci/docker`, repeated `-t`/`--build-arg`/`--label`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
 | `pull` | `--platform` and `--username` with `--password-stdin` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh` |
 | `push`, `image push`, `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--sort repository` |
@@ -1313,12 +1313,31 @@ Long mappings additionally support `condition: service_started`,
 require an effective check; successful completion jobs are not rerun by unchanged
 `up` (explicit `start` can rerun them). Failed health/completion conditions and
 startup errors block downstream startup; already-started services are not rolled back.
-Without a health check, `up --wait` waits for a running process. Its HTTP
-listener may not be ready yet. Probe the endpoint in `healthcheck.test` and
+Without a health check, `up --wait` reports `running (no healthcheck)`.
+This confirms process startup; the HTTP listener may not be ready yet.
+For `running (healthy)`, probe the endpoint in `healthcheck.test` and
 use `condition: service_healthy` for clients that need it during startup.
 
-Place `-f FILE`, `--env-file PATH` and `-p/--project-name NAME` **before the subcommand**.
-One Compose file is supported. `-f` overrides `COMPOSE_FILE`. A missing or empty
+Place `-f FILE`, `--profile NAME`, `--env-file PATH` and `-p/--project-name NAME`
+**before the subcommand**. Explicit files merge in command-line order:
+
+```bash
+pvisor compose -f compose.yaml -f compose.dev.yaml config --profiles
+pvisor compose -f compose.yaml -f compose.dev.yaml --profile dev config --check-local -q
+pvisor compose -f compose.yaml -f compose.dev.yaml --profile dev up --build --wait
+pvisor compose -f compose.yaml -f compose.dev.yaml --profile '*' down
+```
+
+Paths in all files are relative to the **first** file, except `build.dockerfile`
+which is relative to the build context. YAML anchors and interpolation apply
+within each file before merging. Later scalars replace earlier ones. Mappings
+merge by key, including environment, labels and build arguments written as
+lists. Command, entrypoint and health check test arrays replace rather than
+append. Volume and secret grants use the guest target; port identity includes
+host IP, published port, target and protocol. Different port bindings accumulate.
+Review `config` before publishing ports. `!reset` and `!override` are unsupported.
+
+`-f` overrides `COMPOSE_FILE`. A missing or empty
 selection, a list of files (`:` or `COMPOSE_PATH_SEPARATOR`), or an automatically
 discovered override file fails rather than silently operating on a different project.
 Use `-f FILE` to choose just one file. Without a selection, search the current directory and parents, preferring
@@ -1328,10 +1347,21 @@ in each directory. Project naming uses `-p`, `COMPOSE_PROJECT_NAME`, top-level
 store identify the same project, even from different directories. Project names
 are at most 48 lowercase ASCII letters/digits/`-_`, starting with a letter/digit.
 Use distinct `-p NAME` values for separate checkouts and CI jobs, including
-cleanup. Without `-p`, `down -v` prints the resolved project name before
+cleanup. The CLI warns on stderr when existing members record a different
+working directory. This does not block the command or isolate checkouts.
+Older containers may lack this label. Without `-p`, `down -v` prints the resolved project name before
 proceeding. This is a warning, not a confirmation prompt.
 Service and container names must be single DNS-style labels of at most 63 bytes
 (underscores accepted); service names must be lowercase.
+
+Services without `profiles` are always active. Repeat `--profile NAME`, set
+`COMPOSE_PROFILES=dev,test`, or use `--profile '*'` to enable every profile.
+CLI profiles replace the environment selection. Naming a service activates
+its profiles; `up SERVICE` still starts only that service and its dependencies.
+Dependencies disabled by profiles must be enabled explicitly. `config --profiles`
+lists declared profiles. `down` leaves disabled services alone (also with
+`--remove-orphans`); when such containers remain, shared networks and named
+volumes are retained. Use `--profile '*' down -v` to include all profiles.
 
 For memory-intensive development servers, use `pvisor compose --default-memory
 1536MiB up --wait` to set guest RAM without editing the Compose file. Only
@@ -1488,9 +1518,36 @@ configuration remain selected. A manually replaced owner/configuration still
 fails the wait; old execution health cannot satisfy a successor's readiness.
 
 Local builds accept `build: ./context` or a mapping with `context` (default `.`),
-`dockerfile` (relative to the context), `args` (map/list), `target`, and
-`network: default|none`. Contexts resolve relative to the Compose file.
-When `dockerfile` is omitted, `build` and `up` use the same `Dockerfile` then
+`dockerfile` (relative to the context) or `dockerfile_inline`, `args` (map/list),
+`target`, `network: default|none`, `tags`, `labels`, `pull` and `no_cache`.
+Contexts resolve relative to the Compose file. The two Dockerfile sources are
+mutually exclusive. Compose interpolates inline text: write `$$` for a dollar
+that the Dockerfile or guest shell should receive. For example:
+
+```yaml
+services:
+  app:
+    image: demo:local
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine:3.20
+        ARG MSG
+        RUN echo "$$MSG" > /message
+        CMD ["cat", "/message"]
+      args: {MSG: hello}
+      tags: [demo:extra]
+      labels: {org.example.source: local}
+      network: none
+```
+
+`pvisor compose build app` publishes both tags; `pvisor compose run --rm app`
+prints `hello`. `build.labels` sets image metadata, not container overrides.
+`build.pull: true` refreshes base images and `build.no_cache: true` skips
+RUN cache reads whenever a build occurs. CLI `--pull` and `--no-cache`
+can enable these options for all selected builds. Neither setting alone
+forces `up` to rebuild an existing service image; use `up --build`.
+When neither Dockerfile source is specified, `build` and `up` use the same `Dockerfile` then
 `Containerfile` lookup and ignore rules as [standalone builds](#vm-isolated-image-builds-experimental).
 `config --images` lists one effective image reference per service in the same
 order as `config --services`, without opening the store or reading Dockerfiles.
@@ -1500,6 +1557,8 @@ the tag `<project>-<service>:latest`; `image` overrides that tag when provided.
 ```bash
 pvisor compose config --images
 pvisor compose build --check --with-dependencies app
+pvisor compose build -q app
+pvisor compose --progress plain build app
 pvisor compose build --build-arg VERSION=1 app
 pvisor compose build
 pvisor compose build --no-cache --pull app
@@ -1514,11 +1573,26 @@ Repeatable `--build-arg NAME[=VALUE]` overrides `build.args` for each selected
 build. The last value wins, `NAME=` is empty, and bare `NAME` forwards that
 host variable if set. Overrides do not change interpolation or later builds.
 
-`up` builds missing local images when a build section exists; `--build` always
-invokes the builder, and `--no-build` never builds. This bounded profile is
-local-first even when both `image` and `build` are present, rather than trying
-the remote service tag before building. Image-only missing references are
-pulled normally; `compose pull` skips services without an explicit image.
+`compose build -q` suppresses successful output, including RUN logs. Use
+`compose --progress auto|plain|quiet` for build progress or `up --quiet-build`
+to keep lifecycle output. Auto uses the plain renderer. Errors still return
+nonzero. `--check -q` is silent on success for supported runtime settings.
+
+Without `pull_policy`, `up` prefers a local image, builds a missing image
+when a build is declared, and otherwise pulls. `--build` forces declared
+builds; `--no-build` forbids building. For explicit `image` references:
+
+| `pull_policy` | Image selection |
+| --- | --- |
+| `always` | Resolve the remote image, even with a local tag. |
+| `missing` or `if_not_present` | Pull absent images and refresh `latest`, including an omitted tag. |
+| `never` | Do not pull the service image. A missing image needs an allowed local build. |
+| `build` | Rebuild from the required `build` section. With `--no-build`, require a local image. |
+
+`up --pull always|missing|never` overrides the service policy for that invocation.
+An explicit pull failure is reported rather than silently switching to a build.
+`compose pull` skips generated tags and `never`/`build` services. The service
+policy does not restrict base image downloads or RUN networking.
 Changing source files alone does not refresh a cached service image: use
 `compose build` or `up --build`. RUNs retain the existing VM-isolated builder,
 cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
@@ -1576,7 +1650,18 @@ Configuration validation never opens the Docker store or launches a Session.
 `config` and `build --check` are planning commands. `config` retains known
 runtime declarations and warns on stderr unless quiet. `config --check-runtime -q`
 also rejects unavailable VM capabilities before automation calls `up`. It
-does not check image availability or guest readiness. Host networking,
+does not check image availability or guest readiness. Add `--check-local`
+to check bind sources, file secret metadata and local build inputs for the
+selected services and their dependencies. For example:
+
+```bash
+pvisor compose config --check-runtime --check-local -q app
+```
+
+This checks build inputs even when a local tag could be reused. It does not
+read secret contents or run any Dockerfile commands. Use strings in command,
+entrypoint and health check arrays: `[sleep, "60"]`, not `[sleep, 60]`.
+Host networking,
 UDP publication or extra capabilities without opt-in, unsupported sysctls
 and alternate runtimes are not executed or silently discarded.
 
@@ -1653,10 +1738,10 @@ fields and obsolete top-level `version`. YAML anchors, aliases and `<<` mapping
 merges are resolved before interpolation and field validation. Explicit keys win;
 in merge sequences earlier mappings win over later ones. Merges are shallow
 (use a separate anchor for a nested mapping such as `environment`). This is not
-multiple-file Compose merging, `extends`, or support for custom YAML tags.
-Remote/inline build contexts, build secrets/SSH mounts, nonlocal volume
+the same operation as explicit `-f` merging. `extends`, custom YAML tags,
+remote/inline build contexts, SSH mounts, nonlocal volume
 drivers/options, external networks, port ranges,
-dependency `restart`/`required: false` options, profiles, scaling, multiple-file merging,
+dependency `restart`/`required: false` options, scaling,
 external or environment secrets, config objects and staged binds are not implemented.
 VM/platform and networking limits are the same as `run`.
 
@@ -2228,6 +2313,11 @@ pvisor builder prune --all --force --filter until=24h --keep-storage 2GB
 ```
 
 `build` looks for `Dockerfile`, then `Containerfile`, unless `-f` is explicit.
+`pvisor build -f - -t app:local . < Dockerfile.dev` reads a UTF-8 Dockerfile
+of up to 16 MiB from stdin while keeping `.` as the local COPY context.
+`--check` uses the same input. Stdin and inline Dockerfiles use the context
+ignore files, not `Dockerfile.dockerignore`. The context itself cannot be a
+tar stream. Repeat `--label KEY=VALUE` to override final image labels.
 Progress on stderr identifies the stage and step; Compose also identifies the
 service. The target (last stage by default) selects its transitive FROM and
 COPY --from dependencies. Unrelated stages do not pull bases or execute RUN.
@@ -2249,7 +2339,7 @@ types instead of OCI. The export is still an image layout, not a Docker archive.
 
 `build` reuses the image catalog, OverlayCore and the container VM launch path.
 Every `RUN` executes in a fresh native VM as the host's ordinary user, with only
-its private rootfs overlay and optional build-local caches writable. The build context is captured without
+its private rootfs overlay and optional cache mounts writable. The build context is captured without
 following symlinks; it is copied by `COPY`, never mounted into a RUN VM. No host
 shell, Docker socket, host bind mount or privileged build mode is exposed.
 The frontend owns each VMM through a private pipe; timeout/error reaps it, and
@@ -2297,10 +2387,52 @@ lease protects checkpoints through final publication. Sealed layers are reused
 when only image metadata changes, avoiding a second full filesystem export.
 Cache storage still uses flattened layers rather than incremental layers; cold
 builds pay checkpoint export/import and warm builds pay blob verification/import.
-`RUN --mount=type=cache,target=/path` provides a private directory shared
-by target path during one build only. It is not included in image layers or
-checkpoints. Treat it as potentially empty, including after cache hits.
-No remote cache, cross-build mount persistence or automatic quota is implemented.
+`RUN --mount=type=cache,target=/path` shares scratch by target during one
+build. For reuse across builds in the same store and canonical context, use
+`RUN --mount=type=cache,id=packages,target=/path,sharing=locked ...`.
+An explicit ID or `sharing=locked|shared` enables persistence; without an ID
+the latter two use the target path. Writers are serialized even for `shared`.
+`sharing=private` uses build-local scratch without an ID. Mount contents are
+not part of image layers or checkpoint keys. `--no-cache` reruns instructions
+but does not empty mounts. `builder prune` reclaims persistent mounts as
+unused entries. No remote cache or automatic quota is implemented.
+
+For a **trusted** Dockerfile, use a file grant rather than ARG or ENV:
+
+```dockerfile
+RUN --mount=type=secret,id=registry,required=true npm ci --userconfig=/run/secrets/registry
+```
+
+```bash
+pvisor build --secret id=registry,src=/private/npmrc -t app:local .
+```
+
+The Compose equivalent is:
+
+```yaml
+services:
+  app:
+    build:
+      context: .
+      secrets:
+        - source: credentials
+          target: registry
+secrets:
+  credentials:
+    file: /private/npmrc
+```
+
+Short form `build.secrets: [credentials]` uses the source name as the ID.
+The Dockerfile may specify another absolute guest `target`; an ungranted
+optional ID is not mounted. Only regular nonsymlink files permitting a hard
+link into the store are supported. No host environment secret lookup.
+Keep credentials outside **every** build context. Granted inodes, including
+hard links, are excluded from that build's COPY snapshot. Other services
+may have different grants. The build disables persistent checkpoints,
+persistent cache mounts and guest RUN output when granted secrets. Commands
+and their arguments remain visible; never put credentials in them. Only the
+requesting RUN gets the read-only file. A malicious or careless command can
+still persist the contents in an artifact or send them over the network.
 
 `pvisor builder prune` follows Docker's builder command layout. It prompts unless
 `-f`/`--force` is supplied; noninteractive calls require that flag. By default it

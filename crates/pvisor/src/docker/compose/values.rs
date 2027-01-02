@@ -104,7 +104,7 @@ pub(super) fn ports<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Parsed<Port>>
         .collect()
 }
 
-fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Port>> {
+pub(super) fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Port>> {
     fn number<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
         unsigned(d, "expected a decimal port number")?
             .ok_or_else(|| D::Error::custom("missing port"))

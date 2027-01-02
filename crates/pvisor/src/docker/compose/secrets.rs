@@ -80,21 +80,26 @@ pub(super) fn validate(
     Ok(())
 }
 
-pub(super) fn attach(
-    config: &mut Create,
-    key: &str,
-    definition: &Definition,
-) -> anyhow::Result<()> {
-    let file = &definition.file;
-    let metadata = file
+pub(super) fn check_file(key: &str, definition: &Definition) -> anyhow::Result<()> {
+    let metadata = definition
+        .file
         .symlink_metadata()
         .with_context(|| format!("stat secret file {key:?}"))?;
     ensure!(
         metadata.is_file(),
         "secret {key:?} requires an ordinary nonsymlink file"
     );
+    Ok(())
+}
+
+pub(super) fn attach(
+    config: &mut Create,
+    key: &str,
+    definition: &Definition,
+) -> anyhow::Result<()> {
+    check_file(key, definition)?;
     config.mounts.push(Mount {
-        source: file.clone(),
+        source: definition.file.clone(),
         target: target(key),
         read_only: true,
         staged: false,

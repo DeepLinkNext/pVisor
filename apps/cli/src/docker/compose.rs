@@ -8,9 +8,15 @@ use std::io::IsTerminal;
 
 #[derive(Debug, Args)]
 pub(crate) struct ComposeArgs {
-    /// Use a single Compose YAML or JSON file.
+    /// Compose files in merge order; relative paths use the first file's directory.
     #[arg(short, long)]
-    file: Option<PathBuf>,
+    file: Vec<PathBuf>,
+    /// Enable a profile (repeatable); use '*' for all profiles.
+    #[arg(long, value_name = "NAME")]
+    profile: Vec<String>,
+    /// Build progress style. Auto uses plain output.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "plain", "quiet"])]
+    progress: String,
     /// Read project variables instead of .env; repeatable, later files win.
     #[arg(long = "env-file", value_name = "PATH")]
     env_files: Vec<PathBuf>,
@@ -45,9 +51,15 @@ enum ComposeCommand {
         /// Also require VM support for the requested runtime, network and privilege settings.
         #[arg(long)]
         check_runtime: bool,
+        /// Check local binds, file secrets and build inputs without pulling or starting services.
+        #[arg(long)]
+        check_local: bool,
         /// Print only service names.
         #[arg(long, group = "config_list")]
         services: bool,
+        /// List all declared profiles, including inactive profiles.
+        #[arg(long, group = "config_list")]
+        profiles: bool,
         /// Print one image reference per service, including generated build tags.
         #[arg(long, group = "config_list", conflicts_with = "quiet")]
         images: bool,
@@ -68,6 +80,9 @@ enum ComposeCommand {
     Pull(Services),
     /// Build local service images.
     Build {
+        /// Suppress build progress and successful output.
+        #[arg(short, long)]
+        quiet: bool,
         /// Override a build argument for each selected build; NAME reads the host.
         #[arg(long = "build-arg", value_name = "NAME[=VALUE]")]
         build_args: Vec<String>,
@@ -116,6 +131,12 @@ enum ComposeCommand {
         /// Skip image builds.
         #[arg(long)]
         no_build: bool,
+        /// Override image pull policy for this invocation.
+        #[arg(long, value_parser = ["always", "missing", "never"])]
+        pull: Option<String>,
+        /// Suppress build progress and RUN output.
+        #[arg(long)]
+        quiet_build: bool,
         /// Replace containers even if unchanged.
         #[arg(long, conflicts_with = "no_recreate")]
         force_recreate: bool,
@@ -234,6 +255,35 @@ struct Services {
     services: Vec<String>,
 }
 
+impl ComposeCommand {
+    fn selection(&self) -> &[String] {
+        match self {
+            Self::Config { selected, .. } => selected,
+            Self::Port { service, .. } => std::slice::from_ref(service),
+            Self::Pull(args) | Self::Start(args) => &args.services,
+            Self::Build { services, .. }
+            | Self::Up { services, .. }
+            | Self::Ps { services, .. }
+            | Self::Logs { services, .. }
+            | Self::Restart { services, .. }
+            | Self::Stop { services, .. } => services,
+            Self::Exec { invocation, .. } | Self::Run { invocation, .. } => &invocation[..1],
+            Self::Down { .. } => &[],
+        }
+    }
+}
+
+fn project_store(project: &Project) -> anyhow::Result<Store> {
+    let store = Store::discover()?;
+    for directory in project.other_directories(&store)? {
+        eprintln!(
+            "Warning: project {:?} already has containers from {directory:?}. This command shares their lifecycle. Use a distinct -p NAME for each checkout.",
+            project.name()
+        );
+    }
+    Ok(store)
+}
+
 fn tail(value: &str) -> Result<docker::LogStart, String> {
     if value == "all" {
         return Ok(docker::LogStart::All);
@@ -268,8 +318,8 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
             .context("--project-only requires an explicit --project-name")?;
         Project::validate_name(name)?;
         ensure!(
-            args.file.is_none() && args.env_files.is_empty(),
-            "--project-only cannot be combined with --file or --env-file"
+            args.file.is_empty() && args.env_files.is_empty() && args.profile.is_empty(),
+            "--project-only cannot be combined with --file, --env-file or --profile"
         );
         ensure!(!volumes, "--project-only preserves volumes");
         Project::down_project_only(&Store::discover()?, name, timeout.map(Duration::from_secs))?;
@@ -304,10 +354,12 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     };
     let explicit_admission = (args.publish_udp || !args.allow_guest_cap.is_empty())
         && matches!(mode, LoadMode::Admission);
-    let mut project = Project::load_with_env_files(
-        args.file.as_deref(),
+    let mut project = Project::load_files(
+        &args.file,
         args.project_name.as_deref(),
         &args.env_files,
+        &args.profile,
+        args.command.selection(),
         if explicit_admission {
             LoadMode::Plan
         } else {
@@ -316,6 +368,24 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     )?;
     if args.publish_udp {
         project.enable_udp_publication();
+    }
+    if args.progress == "quiet"
+        || matches!(
+            args.command,
+            ComposeCommand::Build { quiet: true, .. }
+                | ComposeCommand::Up {
+                    quiet_build: true,
+                    ..
+                }
+        )
+    {
+        project.quiet_build();
+    }
+    if let ComposeCommand::Up {
+        pull: Some(policy), ..
+    } = &args.command
+    {
+        project.override_pull_policy(policy)?;
     }
     for cap in args.allow_guest_cap {
         project.allow_guest_capability(cap);
@@ -331,7 +401,9 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     if let ComposeCommand::Config {
         quiet,
         check_runtime,
+        check_local,
         services,
+        profiles,
         images,
         volumes,
         networks,
@@ -345,8 +417,15 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         } else if !quiet && let Err(error) = project.check_runtime() {
             eprintln!("Warning: configuration is valid but cannot be started by pVisor: {error:#}");
         }
+        if check_local {
+            project.check_local(&selected)?;
+        }
         if !quiet {
-            if services {
+            if profiles {
+                for profile in project.profiles() {
+                    println!("{profile}");
+                }
+            } else if services {
                 for service in order {
                     println!("{service}");
                 }
@@ -374,6 +453,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     if let ComposeCommand::Build {
+        quiet,
         build_args,
         check,
         no_cache,
@@ -392,7 +472,9 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 );
             }
             for service in project.check_build(&selected, &overrides)? {
-                println!("{service}: build check passed");
+                if !quiet {
+                    println!("{service}: build check passed");
+                }
             }
         } else {
             let settings = BuildSettings {
@@ -400,30 +482,22 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 pull,
                 run_timeout: timeout.map(Duration::from_secs),
             };
-            for image in
-                project.build_with_args(&Store::discover()?, &selected, &settings, &overrides)?
-            {
-                println!("{}", image.reference);
+            for image in project.build_with_args(
+                &project_store(&project)?,
+                &selected,
+                &settings,
+                &overrides,
+            )? {
+                if !quiet {
+                    println!("{}", image.reference);
+                }
             }
         }
         return Ok(0);
     }
     // Configuration and selection failures must not initialize Docker storage.
-    let selection = match &args.command {
-        ComposeCommand::Port { service, .. } => std::slice::from_ref(service),
-        ComposeCommand::Pull(args) | ComposeCommand::Start(args) => &args.services[..],
-        ComposeCommand::Up { services, .. }
-        | ComposeCommand::Ps { services, .. }
-        | ComposeCommand::Logs { services, .. }
-        | ComposeCommand::Restart { services, .. }
-        | ComposeCommand::Stop { services, .. } => services,
-        ComposeCommand::Exec { invocation, .. } | ComposeCommand::Run { invocation, .. } => {
-            &invocation[..1]
-        }
-        _ => &[],
-    };
-    project.order(selection, false)?;
-    let store = Store::discover()?;
+    project.order(args.command.selection(), false)?;
+    let store = project_store(&project)?;
     match args.command {
         ComposeCommand::Config { .. } | ComposeCommand::Build { .. } => unreachable!(),
         ComposeCommand::Pull(args) => {
@@ -493,7 +567,23 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 return Ok(0);
             }
             for instance in instances {
-                println!("{}\t{}", instance.name, instance.state);
+                if wait {
+                    let current = store.resolve(&instance.id)?;
+                    let status = if current.state != "running" {
+                        current.state
+                    } else if current.config.healthcheck.is_none() {
+                        "running (no healthcheck)".to_owned()
+                    } else {
+                        let health = store
+                            .health(&current.id)?
+                            .filter(|s| s.generation == current.generation)
+                            .map_or_else(|| "starting".to_owned(), |s| s.state.to_string());
+                        format!("running ({health})")
+                    };
+                    println!("{}\t{status}", current.name);
+                } else {
+                    println!("{}\t{}", instance.name, instance.state);
+                }
             }
         }
         ComposeCommand::Restart { services, timeout } => {

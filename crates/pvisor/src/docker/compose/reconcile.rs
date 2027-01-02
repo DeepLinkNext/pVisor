@@ -25,6 +25,8 @@ impl Project {
         let mut definition = self.document.services[service].clone();
         // A build definition is an image producer, not a runtime configuration.
         definition.build = None;
+        definition.profiles.clear();
+        definition.pull_policy = None;
         // Keep the existing default-network identity across upgrades. Moving
         // to or from a segmented network changes the admitted packet policy.
         if self.segmented() {
@@ -110,7 +112,7 @@ impl Project {
         let order = self.order(services, options.dependencies)?;
         let existing = store.instances(true)?;
         let mut plans = vec![];
-        // Reject name/ownership/platform conflicts before builds or volume creation.
+        // Reject invalid local inputs before builds or resource creation.
         for name in &order {
             let definition = &self.document.services[name];
             if let Some(platform) = &definition.platform {
@@ -131,6 +133,9 @@ impl Project {
                 "multiple containers recorded for service {name}"
             );
             let previous = members.first().map(|instance| (*instance).clone());
+            if previous.is_none() || !matches!(options.recreate, RecreatePolicy::Never) {
+                self.check_mount_sources(name)?;
+            }
             if let Some(name) = &definition.container_name {
                 let old = previous.as_ref().map(|i| i.id.as_str());
                 check_service_name(&existing, name, old.as_slice())?;

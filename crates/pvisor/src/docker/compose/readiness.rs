@@ -2,6 +2,24 @@
 use super::*;
 use health::{Healthcheck, State};
 
+pub(super) fn service_failure(instance: &Instance) -> anyhow::Error {
+    let service = instance
+        .compose
+        .as_ref()
+        .map_or(instance.name.as_str(), |m| m.service.as_str());
+    let exit = match instance.exit_code {
+        Some(127) => " (exit code 127; check the executable and PATH in the image)".into(),
+        Some(126) => " (exit code 126; check executable permissions in the image)".into(),
+        Some(code) => format!(" (exit code {code})"),
+        None => String::new(),
+    };
+    anyhow::anyhow!(
+        "service {service} is {}{exit}; inspect logs with `pvisor logs {}`",
+        instance.state,
+        instance.name
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Condition {
     #[default]
@@ -313,22 +331,11 @@ impl Project {
             }
             if condition == Condition::CompletedSuccessfully {
                 if current.state == "exited" {
-                    ensure!(
-                        current.exit_code == Some(0),
-                        "dependency {} exited with code {:?}",
-                        current.name,
-                        current.exit_code
-                    );
+                    ensure!(current.exit_code == Some(0), service_failure(&current));
                     return Ok(());
                 }
             } else {
-                ensure!(
-                    current.state == "running",
-                    "dependency {} is {}, exit code {:?}",
-                    current.name,
-                    current.state,
-                    current.exit_code
-                );
+                ensure!(current.state == "running", service_failure(&current));
                 if condition == Condition::Started {
                     return Ok(());
                 }

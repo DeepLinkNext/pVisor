@@ -1,5 +1,5 @@
 //! Sequential Dockerfile builds. Each RUN self-executes a fresh native VM;
-//! only its private overlay and build-scoped caches are writable.
+//! only its private overlay and selected cache mounts are writable.
 //! No Docker daemon or host shell is used.
 #![deny(missing_docs)]
 use super::*;
@@ -11,6 +11,7 @@ use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 mod cache;
 mod dockerfile;
 mod filesystem;
+mod mounts;
 pub(super) fn export_filesystem(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
     filesystem::export(core, output)
 }
@@ -85,11 +86,26 @@ struct Inputs {
 /// run commands or write outputs. Store overlap, dynamic paths, named owner
 /// lookup and the contents of previous stages require a real build.
 pub fn check(options: &BuildOptions, ignore_file: Option<&Path>) -> anyhow::Result<()> {
+    check_with_source(options, ignore_file, None, &BTreeMap::new())
+}
+
+/// Like [`check`], but an inline Dockerfile replaces the file on disk.
+/// `options.file` then names the source in diagnostics only. Context ignore
+/// rules still apply, without looking for a definition-specific ignore file.
+/// Secret IDs map to regular, nonsymlink files. Check validates grants and
+/// required RUN mounts without reading secret contents or creating links.
+pub fn check_with_source(
+    options: &BuildOptions,
+    ignore_file: Option<&Path>,
+    inline: Option<&str>,
+    secrets: &BTreeMap<String, PathBuf>,
+) -> anyhow::Result<()> {
     let Inputs {
         context,
         recipe,
-        ignore,
-    } = prepare(None, options, ignore_file)?;
+        mut ignore,
+    } = prepare(None, options, ignore_file, inline)?;
+    mounts::validate(&recipe, secrets, &mut ignore)?;
     if recipe.local_sources.is_empty() {
         return Ok(());
     }
@@ -140,6 +156,7 @@ fn prepare(
     store: Option<&Store>,
     options: &BuildOptions,
     ignore_file: Option<&Path>,
+    inline: Option<&str>,
 ) -> anyhow::Result<Inputs> {
     ensure!(options.cpus > 0, "build requires at least one vCPU");
     ensure!(
@@ -182,17 +199,27 @@ fn prepare(
             );
         }
     }
-    let text = read_text(&options.file).with_context(|| {
-        if options.file == options.context.join("Containerfile") {
-            format!(
-                "cannot read Dockerfile or Containerfile at {:?}",
-                options.file
-            )
-        } else {
-            format!("cannot read Dockerfile at {:?}", options.file)
-        }
-    })?;
-    let recipe = dockerfile::parse(&text, &options.build_args, options.target.as_deref())
+    let file_text;
+    let text = if let Some(text) = inline {
+        ensure!(
+            text.len() as u64 <= DEFINITION_LIMIT,
+            "Dockerfile exceeds 16 MiB"
+        );
+        text
+    } else {
+        file_text = read_text(&options.file).with_context(|| {
+            if options.file == options.context.join("Containerfile") {
+                format!(
+                    "cannot read Dockerfile or Containerfile at {:?}",
+                    options.file
+                )
+            } else {
+                format!("cannot read Dockerfile at {:?}", options.file)
+            }
+        })?;
+        &file_text
+    };
+    let recipe = dockerfile::parse(text, &options.build_args, options.target.as_deref())
         .map_err(|error| anyhow::anyhow!("{:?}: {error:#}", options.file))?;
     if wasi_check {
         let target = recipe.stages.last().context("missing WASI output stage")?;
@@ -201,7 +228,11 @@ fn prepare(
             "wasi/wasm preflight requires a scratch output stage without RUN"
         );
     }
-    let ignore = ignore_rules(&context, &options.file, ignore_file)?;
+    let ignore = ignore_rules(
+        &context,
+        inline.is_none().then_some(&options.file),
+        ignore_file,
+    )?;
     Ok(Inputs {
         context,
         recipe,
@@ -216,9 +247,10 @@ fn prepare(
 /// Scratch and multi-stage builds, common configuration instructions and local
 /// COPY are supported. RUN results containing sockets or FIFOs stay private
 /// and uncached; COPY from that stage must not select those entries. Builds
-/// export one flattened filesystem layer. RUN cache mounts share scratch
-/// directories only within this build. Non-local contexts, ADD, ONBUILD,
-/// other RUN mounts, implicit heredoc interpreters and foreign execution are rejected.
+/// export one flattened filesystem layer. Anonymous RUN cache mounts are
+/// build-local; explicit IDs and locked/shared caches persist per context.
+/// Non-local contexts, ADD, ONBUILD, bind mounts, implicit heredoc interpreters
+/// and foreign execution are rejected.
 /// `RUN <<END sh` and `RUN <<END bash` pass the script to the guest shell.
 /// A linked COPY must have one source and a fresh destination. The calling binary
 /// must dispatch [`super::internal_if_requested`] before ordinary startup.
@@ -244,17 +276,52 @@ pub fn build_with_format(
     format: ImageFormat,
     ignore_file: Option<&Path>,
 ) -> anyhow::Result<Image> {
+    build_with_source(
+        store,
+        options,
+        format,
+        ignore_file,
+        None,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+/// Build with the publication semantics of [`build_with_format`] and the
+/// Dockerfile selection and ignore rules of [`check_with_source`].
+/// Labels override the selected stage's image labels, not those of its bases.
+/// Keys must be nonempty. Keys and values must not contain NUL.
+/// Explicit secret files require hard-link access on the store filesystem.
+/// Granted builds suppress RUN streams and bypass persistent caches. Only
+/// trusted instructions should receive a grant: a RUN can copy or transmit data.
+pub fn build_with_source(
+    store: &Store,
+    options: &BuildOptions,
+    format: ImageFormat,
+    ignore_file: Option<&Path>,
+    inline: Option<&str>,
+    labels: &BTreeMap<String, String>,
+    secrets: &BTreeMap<String, PathBuf>,
+) -> anyhow::Result<Image> {
+    ensure!(
+        labels
+            .iter()
+            .all(|(key, value)| !key.is_empty() && !key.contains('\0') && !value.contains('\0')),
+        "invalid image label"
+    );
     let Inputs {
         context,
         recipe,
-        ignore,
-    } = prepare(Some(store), options, ignore_file)?;
+        mut ignore,
+    } = prepare(Some(store), options, ignore_file, inline)?;
+    let identities = mounts::validate(&recipe, secrets, &mut ignore)?;
     let builds = store.root.join("builds");
     private_directory(&builds)?;
     let work = tempfile::Builder::new()
         .prefix("build-")
         .tempdir_in(&builds)?;
     let snapshot = work.path().join("context");
+    let grants = mounts::pin(work.path(), secrets, &identities)?;
     // COPY --from only reads completed stages, not the local context.
     if !recipe.local_sources.is_empty() {
         filesystem::snapshot(&context, &snapshot, &ignore)?;
@@ -267,17 +334,21 @@ pub fn build_with_format(
         cache: cache::Cache::open(store)?,
         work: work.path(),
         snapshot,
+        context,
+        grants,
         options,
         globals: recipe.globals,
     };
     let _lease = builder.cache.lease(false)?;
     let mut stages = Vec::new();
-    for input in recipe.stages {
+    let target = recipe.stages.len();
+    for (index, input) in recipe.stages.into_iter().enumerate() {
         if !input.needed {
             stages.push((input.name, None));
             continue;
         }
-        let (name, built) = build_stage(&builder, input, &stages)?;
+        let output_labels = (index + 1 == target).then_some(labels);
+        let (name, built) = build_stage(&builder, input, &stages, output_labels)?;
         stages.push((name, Some(built)));
     }
     let mut result = stages
@@ -300,6 +371,8 @@ struct Builder<'a> {
     cache: cache::Cache,
     work: &'a Path,
     snapshot: PathBuf,
+    context: PathBuf,
+    grants: BTreeMap<String, file_bind::Share>,
     options: &'a BuildOptions,
     globals: BTreeMap<String, String>,
 }
@@ -308,6 +381,7 @@ fn build_stage(
     builder: &Builder<'_>,
     input: dockerfile::Stage,
     stages: &[(String, Option<Completed>)],
+    output_labels: Option<&BTreeMap<String, String>>,
 ) -> anyhow::Result<(String, Completed)> {
     let options = builder.options;
     let cache = &builder.cache;
@@ -387,8 +461,20 @@ fn build_stage(
             ]))?);
             match instruction.name.as_str() {
                 "RUN" => {
-                    let _key = cacheable.then(|| cache.key_lock(&chain)).transpose()?;
-                    if cacheable
+                    let (command, targets) = dockerfile::run_arguments(&instruction.value)?;
+                    if targets.iter().any(|m| {
+                        matches!(
+                            m.source,
+                            dockerfile::RunSource::Cache {
+                                persistent_id: Some(_)
+                            }
+                        )
+                    }) {
+                        chain = digest(&serde_json::to_vec(&(&chain, &builder.context))?);
+                    }
+                    let persist = cacheable && builder.grants.is_empty();
+                    let _key = persist.then(|| cache.key_lock(&chain)).transpose()?;
+                    if persist
                         && !options.no_cache
                         && let Some(built) = cache.load(&chain, builder.work)?
                     {
@@ -402,7 +488,6 @@ fn build_stage(
                         stage.cmd_set = cmd_set;
                         return Ok(stage);
                     }
-                    let (command, targets) = dockerfile::run_arguments(&instruction.value)?;
                     let argv = if command.starts_with('[') {
                         words(command)?
                     } else {
@@ -410,7 +495,7 @@ fn build_stage(
                         a.push(command.to_owned());
                         a
                     };
-                    stage.run(argv, &env, options, targets)?;
+                    stage.run(argv, &env, builder, targets)?;
                     if !cacheable {
                         return Ok(stage);
                     }
@@ -426,7 +511,9 @@ fn build_stage(
                         }
                         return Ok(stage);
                     };
-                    cache.save(&chain, &built)?;
+                    if persist {
+                        cache.save(&chain, &built)?;
+                    }
                     chain = digest(&serde_json::to_vec(&json!([chain, built.image.digest]))?);
                     let mut resumed = Stage::new(private.clone(), *built, name, options)?;
                     resumed.cmd_set = cmd_set;
@@ -520,6 +607,12 @@ fn build_stage(
             )
         })?;
     }
+    // Publication labels must not change the cache keys of preceding RUN steps.
+    if let Some(labels) = output_labels {
+        for (key, value) in labels {
+            stage.config["Labels"][key] = value.as_str().into();
+        }
+    }
     let output = match last_output {
         Some(output) => output,
         None => stage.finish(builder.work, args)?,
@@ -593,7 +686,7 @@ fn health_declaration(text: &str) -> anyhow::Result<Value> {
 
 fn ignore_rules(
     context: &Path,
-    file: &Path,
+    file: Option<&Path>,
     explicit: Option<&Path>,
 ) -> anyhow::Result<filesystem::Ignore> {
     let read = |path: &Path| {
@@ -605,16 +698,19 @@ fn ignore_rules(
     if let Some(path) = explicit {
         return read(path);
     }
-    let mut specific = file.as_os_str().to_owned();
-    specific.push(".dockerignore");
+    let specific = file.map(|file| {
+        let mut path = file.as_os_str().to_owned();
+        path.push(".dockerignore");
+        PathBuf::from(path)
+    });
     let mut defaults = [
         context.join(".dockerignore"),
         context.join(".containerignore"),
     ];
-    if file.ends_with("Containerfile") {
+    if file.is_some_and(|file| file.ends_with("Containerfile")) {
         defaults.reverse();
     }
-    for path in std::iter::once(PathBuf::from(specific)).chain(defaults) {
+    for path in specific.into_iter().chain(defaults) {
         match path.symlink_metadata() {
             Ok(_) => return read(&path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -624,25 +720,32 @@ fn ignore_rules(
     filesystem::Ignore::new("")
 }
 
+const DEFINITION_LIMIT: u64 = 16 * 1024 * 1024;
+
 fn read_text(path: &Path) -> io::Result<String> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
     let input = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
     let metadata = input.metadata()?;
-    if !metadata.is_file() || metadata.len() > LIMIT {
+    if !metadata.is_file() || metadata.len() > DEFINITION_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "build definition must be a regular file of at most 16 MiB",
         ));
     }
+    read_definition(input)
+}
+
+/// Read one UTF-8 Dockerfile, rejecting invalid text or more than 16 MiB.
+/// Stops at EOF or after reading one byte beyond the limit.
+pub fn read_definition(input: impl Read) -> io::Result<String> {
     let mut bytes = Vec::new();
-    input.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
+    input.take(DEFINITION_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > DEFINITION_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "build definition grew beyond 16 MiB",
+            "build definition exceeds 16 MiB",
         ));
     }
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -981,9 +1084,10 @@ impl Stage {
         &mut self,
         argv: Vec<String>,
         env: &BTreeMap<String, String>,
-        options: &BuildOptions,
-        targets: Vec<&Path>,
+        builder: &Builder<'_>,
+        targets: Vec<dockerfile::RunMount<'_>>,
     ) -> anyhow::Result<()> {
+        let options = builder.options;
         self.checkpoint = None;
         ensure!(!argv.is_empty(), "RUN has no command");
         let mut session = self.store.selected_session(&self.instance)?;
@@ -996,20 +1100,13 @@ impl Stage {
             .or_insert_with(|| DEFAULT_GUEST_PATH.into());
         profile.cwd.clone_from(&self.image.cwd);
         profile.user.clone_from(&self.image.user);
-        // The store belongs to this build's TempDir. Mount contents are
-        // shared between RUNs, never part of the overlay or its checkpoints.
-        for target in targets {
-            let key = digest(target.as_os_str().as_encoded_bytes());
-            let source = self.store.root.join(format!("cache-{}", &key[7..]));
-            private_directory(&source)?;
-            profile.config.mounts.push(Mount {
-                source,
-                target: target.into(),
-                read_only: false,
-                staged: false,
-                volume: None,
-            });
-        }
+        let (mounts, _locks) = mounts::resolve(builder, targets)?;
+        let placeholders = if builder.grants.is_empty() {
+            Vec::new()
+        } else {
+            mounts::placeholders(&self.core()?, &mounts)?
+        };
+        profile.config.mounts = mounts;
         self.instance = session.transition(Transition::Start)?.publish()?;
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -1018,7 +1115,7 @@ impl Stage {
             .arg(&self.instance.id)
             .arg(&self.instance.generation)
             .stdin(Stdio::piped());
-        let output = run_output(&mut command, options.quiet)?;
+        let output = run_output(&mut command, options.quiet || !builder.grants.is_empty())?;
         // No detached owner: closing this frontend's pipe also kills the VMM on SIGKILL.
         let (_network, mut child) = spawn_vm(
             command,
@@ -1054,6 +1151,9 @@ impl Stage {
             .transition(Transition::Exit(code))?
             .publish()?;
         ensure!(status.success(), "RUN exited with status {}", code);
+        if !placeholders.is_empty() {
+            mounts::cleanup(&self.core()?, &placeholders)?;
+        }
         Ok(())
     }
     fn copy(&mut self, inputs: CopySources) -> anyhow::Result<()> {

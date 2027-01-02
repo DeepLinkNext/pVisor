@@ -23,6 +23,10 @@ Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rus
 也不在构建时选择内核。独立 Cargo 构建若未嵌入该载荷，选择实验内核会明确报错，
 不下载、不编译、不回退到 Linux。实验内核不接受 `set_firmware_path`。
 
+全新 Rust native VM 在启动时用宿主的 Unix 时间初始化实时时钟，不依赖根文件系统
+是否使用 WAL。这样 Dockerfile 的 `RUN` 在普通 overlay 上也能校验证书有效期。
+这不是持续的时钟同步，也不改变单调时钟的起点。
+
 全新 Rust native VM 可在宿主设置 `PVISOR_RNGK_SYSCALL_PROFILE=1`，
 由 guest root 读取 `/proc/rngk_syscalls`。这是全机累计分发次数，不是耗时或单进程统计。
 默认关闭；[计数口径和验证方法](../../guest/kernel/README.md#syscall-counts)。

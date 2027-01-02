@@ -16,7 +16,7 @@ pub(crate) static START_TIME: Once<SystemTime> = Once::new();
 pub(crate) static START_TIME_AS_DURATION: Once<Duration> = Once::new();
 
 pub(super) fn init() {
-    // The VMM supplies the launch epoch on WAL boots without a physical RTC.
+    // The VMM supplies the launch epoch independently of the root filesystem.
     let start_time = ostd::boot::boot_info()
         .kernel_cmdline
         .split_ascii_whitespace()

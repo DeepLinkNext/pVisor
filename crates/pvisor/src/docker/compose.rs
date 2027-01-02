@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 mod building;
 mod environment;
+mod merge;
 pub(super) mod networks;
 mod operations;
 mod readiness;
@@ -45,7 +46,7 @@ pub enum LoadMode {
 /// When `up` builds a service's local image.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum BuildPolicy {
-    /// Build only when the selected local image is missing.
+    /// Honor service pull policy; by default build missing local images.
     #[default]
     Missing,
     /// Build every selected service with a build section before convergence.
@@ -134,6 +135,10 @@ struct Document {
 #[serde(default, deny_unknown_fields)]
 struct Service {
     image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull_policy: Option<building::PullPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    profiles: Vec<String>,
     #[serde(
         deserialize_with = "building::definition",
         skip_serializing_if = "Option::is_none"
@@ -218,6 +223,41 @@ struct Service {
 enum Words {
     List(Vec<String>),
     String(String),
+}
+
+// An untagged enum loses both the service path and the offending array index.
+// Never echo the token: interpolation may have supplied sensitive values.
+fn check_command_types(value: &serde_yaml::Value) -> anyhow::Result<()> {
+    let Some(services) = value
+        .get("services")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(());
+    };
+    for (name, service) in services {
+        let Some(name) = name.as_str() else { continue };
+        for (field, words) in [
+            ("command", service.get("command")),
+            ("entrypoint", service.get("entrypoint")),
+            (
+                "healthcheck.test",
+                service.get("healthcheck").and_then(|h| h.get("test")),
+            ),
+        ] {
+            let Some(words) = words.filter(|v| !v.is_null() && !v.is_string()) else {
+                continue;
+            };
+            let list = words.as_sequence().with_context(|| {
+                format!("services.{name}.{field} must be a string or a list of strings")
+            })?;
+            if let Some(i) = list.iter().position(|word| !word.is_string()) {
+                bail!(
+                    "services.{name}.{field}[{i}] must be a string; quote numbers and booleans in YAML"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn arguments<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
@@ -329,6 +369,10 @@ fn pairs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Environment, D::Error
 /// failures retain already-created resources for inspection, retry or `down`.
 pub struct Project {
     name: String,
+    directory: PathBuf,
+    profiles: BTreeSet<String>,
+    inactive: BTreeSet<String>,
+    quiet_build: bool,
     document: Document,
     publish_udp: bool,
     allowed_caps: BTreeSet<GuestCapability>,
@@ -339,8 +383,8 @@ impl Project {
     /// Load one YAML/JSON file. Explicit paths override `COMPOSE_FILE`, then
     /// discovery searches the current directory and its ancestors for
     /// compose.yaml, compose.yml, docker-compose.yaml, then docker-compose.yml.
-    /// Multiple files and discovered override files fail before admission.
-    /// Relative binds, file secrets and service env_file paths use the selected
+    /// Use [`Self::load_files`] for explicit overrides. Ambiguous discovery fails.
+    /// Relative binds, file secrets and service env_file paths use the first
     /// file's directory. File secret contents are never read by the loader.
     ///
     /// Project naming precedence is explicit name, COMPOSE_PROJECT_NAME,
@@ -376,14 +420,34 @@ impl Project {
         env_files: &[PathBuf],
         mode: LoadMode,
     ) -> anyhow::Result<Self> {
+        let file = file.map(Path::to_owned);
+        Self::load_files(file.as_slice(), name, env_files, &[], &[], mode)
+    }
+
+    /// Load ordered files with paths resolved from the first file. An empty
+    /// list uses discovery. Explicit profiles replace `COMPOSE_PROFILES`; `*`
+    /// activates all. Named targets activate their profiles for this load only.
+    /// No storage or VM access; invalid active dependencies fail before admission.
+    pub fn load_files(
+        files: &[PathBuf],
+        name: Option<&str>,
+        env_files: &[PathBuf],
+        profiles: &[String],
+        targets: &[String],
+        mode: LoadMode,
+    ) -> anyhow::Result<Self> {
         let for_admission = !matches!(mode, LoadMode::Existing);
-        let (file, mut variables) = environment::project(file, env_files)?;
+        let (file, mut variables) =
+            environment::project(files.first().map(PathBuf::as_path), env_files)?;
         let base = file.parent().context("Compose file has no parent")?;
-        let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
-        value.apply_merge().context("invalid Compose YAML merge")?;
-        strip_extensions(&mut value);
-        let declared = value
-            .get("name")
+        let mut documents = std::iter::once(&file)
+            .chain(files.iter().skip(1))
+            .map(|file| merge::read(file).with_context(|| format!("read Compose file {file:?}")))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let declared = documents
+            .iter()
+            .rev()
+            .find_map(|doc| doc.get("name"))
             .and_then(serde_yaml::Value::as_str)
             .map(|text| interpolate(text, &variables))
             .transpose()?;
@@ -410,7 +474,16 @@ impl Project {
             derived
         };
         variables.insert("COMPOSE_PROJECT_NAME".into(), name.clone());
-        expand_value(&mut value, &variables)?;
+        for doc in &mut documents {
+            expand_value(doc, &variables)?;
+            check_command_types(doc)?;
+        }
+        let mut documents = documents.into_iter();
+        let mut value = documents.next().unwrap();
+        for (path, next) in files.iter().skip(1).zip(documents) {
+            merge::overlay(&mut value, next)
+                .with_context(|| format!("merge Compose file {path:?}"))?;
+        }
         let mut document: Document = serde_yaml::from_value(value)
             .context("unsupported or invalid Compose configuration")?;
         ensure!(
@@ -418,6 +491,47 @@ impl Project {
             "Compose services must not be empty"
         );
         document.name = Some(name.clone());
+        let mut enabled: BTreeSet<String> = if profiles.is_empty() {
+            variables
+                .get("COMPOSE_PROFILES")
+                .into_iter()
+                .flat_map(|s| s.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            profiles.iter().cloned().collect()
+        };
+        let mut declared_profiles = BTreeSet::new();
+        for (key, service) in &document.services {
+            for profile in &service.profiles {
+                ensure!(
+                    valid_profile(profile),
+                    "service {key}: invalid profile {profile:?}"
+                );
+                declared_profiles.insert(profile.clone());
+                if targets.contains(key) {
+                    enabled.insert(profile.clone());
+                }
+            }
+        }
+        for profile in &enabled {
+            ensure!(
+                profile == "*" || valid_profile(profile),
+                "invalid profile {profile:?}"
+            );
+        }
+        let mut inactive = BTreeSet::new();
+        document.services.retain(|key, service| {
+            let active = service.profiles.is_empty()
+                || enabled.contains("*")
+                || service.profiles.iter().any(|p| enabled.contains(p));
+            if !active {
+                inactive.insert(key.clone());
+            }
+            active
+        });
         document.resolve_networks(&name)?;
         for (key, definition) in &mut document.secrets {
             definition.resolve(&name, key, base)?;
@@ -447,9 +561,13 @@ impl Project {
             );
             if let Some(build) = &mut service.build {
                 build
-                    .resolve(base, &variables)
+                    .resolve(base, &variables, &document.secrets)
                     .with_context(|| format!("service {key}"))?;
             }
+            ensure!(
+                service.pull_policy != Some(building::PullPolicy::Build) || service.build.is_some(),
+                "service {key}: pull_policy: build requires a build definition"
+            );
             service.generated_container_name = service.container_name.is_none();
             let container = service
                 .container_name
@@ -586,9 +704,13 @@ impl Project {
             secrets::validate(service, &document.secrets)
                 .with_context(|| format!("service {key}"))?;
         }
-        // Full-graph validation precedes every operation, including selection.
+        // Validate the entire active graph, not only the named service.
         let project = Self {
             name,
+            directory: base.to_owned(),
+            profiles: declared_profiles,
+            inactive,
+            quiet_build: false,
             document,
             publish_udp: false,
             allowed_caps: BTreeSet::new(),
@@ -599,6 +721,33 @@ impl Project {
             project.check_runtime()?;
         }
         Ok(project)
+    }
+
+    /// All declared profile names, including inactive profiles, in lexical order.
+    pub fn profiles(&self) -> impl Iterator<Item = &str> {
+        self.profiles.iter().map(String::as_str)
+    }
+
+    /// Suppress VM build progress and RUN stdout/stderr, not failures.
+    pub fn quiet_build(&mut self) {
+        self.quiet_build = true;
+    }
+
+    /// Return other recorded working directories for this project. Labels
+    /// are advisory; only recorded Compose membership identifies an owner.
+    pub fn other_directories(&self, store: &Store) -> anyhow::Result<BTreeSet<PathBuf>> {
+        Ok(store
+            .instances(true)?
+            .into_iter()
+            .filter(|i| i.compose.as_ref().is_some_and(|m| m.project == self.name))
+            .filter_map(|i| {
+                i.config
+                    .labels
+                    .get("com.docker.compose.project.working_dir")
+                    .map(PathBuf::from)
+            })
+            .filter(|path| *path != self.directory)
+            .collect())
     }
 
     /// Fill absent service memory limits using the same units and validation as
@@ -683,6 +832,32 @@ impl Project {
         Ok(())
     }
 
+    /// Check local bind sources, file secrets and build inputs for selected services
+    /// and their dependencies. Empty selection checks all services. Does not open
+    /// the store, fetch images, run build steps or check VM availability.
+    pub fn check_local(&self, services: &[String]) -> anyhow::Result<()> {
+        let selected = self.order(services, true)?;
+        for name in &selected {
+            self.check_mount_sources(name)?;
+        }
+        self.check_build(&selected, &BTreeMap::new())?;
+        Ok(())
+    }
+
+    fn check_mount_sources(&self, name: &str) -> anyhow::Result<()> {
+        let service = &self.document.services[name];
+        for volume in &service.volumes {
+            if let Source::Bind(path) = &volume.source {
+                bind_source(name, path)?;
+            }
+        }
+        for key in &service.secrets {
+            secrets::check_file(key, &self.document.secrets[key])
+                .with_context(|| format!("service {name}"))?;
+        }
+        Ok(())
+    }
+
     /// Validated project name; projects with this name share lifecycle in one store.
     pub fn name(&self) -> &str {
         &self.name
@@ -722,6 +897,9 @@ impl Project {
             }
             used.extend(service.volumes.iter().filter_map(Volume::named));
             granted.extend(service.secrets.iter().map(String::as_str));
+            if let Some(build) = &service.build {
+                granted.extend(build.secrets.iter().map(building::Grant::source));
+            }
             networks.extend(service.networks.keys().map(String::as_str));
             let output = &mut value["services"][name.as_str()];
             // Drop absent schema properties on the wire, not in config_hash.
@@ -821,6 +999,10 @@ impl Project {
             if done.contains(name) {
                 return Ok(());
             }
+            ensure!(
+                !project.inactive.contains(name),
+                "service {name} is disabled by profiles; enable its profile with --profile"
+            );
             let service = project
                 .document
                 .services
@@ -918,6 +1100,11 @@ impl Project {
             let Some(image) = &service.image else {
                 continue;
             };
+            if let Some(policy) = service.pull_policy
+                && !policy.should_pull(image, store.local_image(image)?.is_some())
+            {
+                continue;
+            }
             if let Some(platform) = &service.platform {
                 store.pull_for_platform_with_progress(image, platform, progress)?;
             } else {
@@ -961,6 +1148,10 @@ impl Project {
             "Compose up requires resolved service env files"
         );
         self.check_runtime()?;
+        ensure!(
+            !self.document.services.is_empty(),
+            "no active services; select a service or use --profile"
+        );
         let _lease = self.lease(store)?;
         self.up_locked(store, services, options, progress, cancelled)
     }
@@ -1044,7 +1235,8 @@ impl Project {
     }
 
     /// Stop and remove project members, then remove the project's owned networks.
-    /// Orphans (services absent from this file) require remove_orphans=true.
+    /// Orphans require remove_orphans=true. With inactive members left behind,
+    /// retain the project network and named volumes rather than disrupting them.
     /// Images and host bind sources are never deleted. Named volumes survive
     /// unless remove_volumes is true and their name is declared in this file.
     /// Historical undeclared and external volumes are never removed, including
@@ -1073,14 +1265,23 @@ impl Project {
                 .collect();
             instances.extend(store.instances(true)?.into_iter().filter(|instance| {
                 !ids.contains(&instance.id)
-                    && instance
-                        .compose
-                        .as_ref()
-                        .is_some_and(|member| member.project == self.name)
+                    && instance.compose.as_ref().is_some_and(|member| {
+                        member.project == self.name && !self.inactive.contains(&member.service)
+                    })
             }));
         }
         Self::remove_members(store, instances.into_iter().rev(), timeout, remove_volumes)?;
         store.finish_project_retirements(&self.name)?;
+        // A profile disabled by this invocation may still have live members.
+        if !self.inactive.is_empty()
+            && store.instances(true)?.iter().any(|i| {
+                i.compose
+                    .as_ref()
+                    .is_some_and(|m| m.project == self.name && self.inactive.contains(&m.service))
+            })
+        {
+            return Ok(());
+        }
         if remove_volumes {
             self.remove_volumes(store)?;
         }
@@ -1145,20 +1346,15 @@ impl Project {
                     mounts.push(Mount::anonymous(volume.target.clone()));
                     continue;
                 }
-                Source::Bind(path) => (
-                    path.canonicalize().with_context(|| {
-                        format!("service {name}: bind source must be an existing directory or ordinary file: {path:?}")
-                    })?,
-                    None,
-                ),
+                Source::Bind(path) => (bind_source(name, path)?, None),
                 Source::Named(key) => {
                     let name = self.volume_name(key);
                     (store.root.join("volumes").join(name), Some(name.to_owned()))
                 }
             };
             ensure!(
-                source.is_dir() || named.is_none() && source.is_file(),
-                "bind source must be an existing directory or ordinary file"
+                named.is_none() || source.is_dir(),
+                "named volume must be a directory"
             );
             mounts.push(Mount {
                 source,
@@ -1216,6 +1412,10 @@ impl Project {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .chain([
                     ("com.docker.compose.project".into(), self.name.clone()),
+                    (
+                        "com.docker.compose.project.working_dir".into(),
+                        self.directory.to_string_lossy().into_owned(),
+                    ),
                     ("com.docker.compose.service".into(), name.into()),
                     ("com.docker.compose.container-number".into(), "1".into()),
                 ])
@@ -1264,9 +1464,9 @@ fn discover_file() -> anyhow::Result<PathBuf> {
                 match overlay.symlink_metadata() {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(e.into()),
-                    Ok(_) => bail!(
-                        "found {overlay:?}; Compose file merging is unsupported; use -f FILE to explicitly select one file"
-                    ),
+                    Ok(_) => {
+                        bail!("found {overlay:?}; explicitly select -f FILE or -f FILE -f OVERRIDE")
+                    }
                 }
             }
             return file
@@ -1275,6 +1475,27 @@ fn discover_file() -> anyhow::Result<PathBuf> {
         }
     }
     bail!("no Compose file found; use -f FILE")
+}
+
+fn bind_source(service: &str, path: &Path) -> anyhow::Result<PathBuf> {
+    let message = || {
+        format!(
+            "service {service}: bind source must be an existing directory or ordinary file: {path:?}"
+        )
+    };
+    let source = path.canonicalize().with_context(message)?;
+    let metadata = source.metadata().with_context(message)?;
+    ensure!(metadata.is_dir() || metadata.is_file(), "{}", message());
+    Ok(source)
+}
+
+fn valid_profile(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 
 fn project_name(name: &str) -> bool {
