@@ -62,6 +62,15 @@ fn p0_help_and_invalid_arguments_do_not_create_storage() {
     }
     for args in [
         vec!["ps", "--filter", "unknown=x"],
+        vec!["ps", "--filter", "publish=99999"],
+        vec!["ps", "--filter", "publish=8001-8000"],
+        vec!["ps", "--filter", "network="],
+        vec![
+            "inspect",
+            "--format",
+            "{{range .NetworkSettings.Networks}}",
+            "fixture",
+        ],
         vec!["rm", "-t0", "fixture"],
         vec!["rm", "-f", "--time=-1", "fixture"],
         vec!["rm", "-f", "--time=86401", "fixture"],
@@ -87,6 +96,9 @@ fn p0_help_and_invalid_arguments_do_not_create_storage() {
         vec!["cp", "one:/a", "two:/b"],
         vec!["cp", "local", "other"],
         vec!["cp", "-", "one:/a"],
+        vec!["logs", "one", "--tail"],
+        vec!["logs", "--since", "not-a-time", "one"],
+        vec!["container", "logs", "--until", "bad", "one"],
     ] {
         assert!(!call(&home, &args).status.success(), "{args:?}");
     }
@@ -315,6 +327,60 @@ fn volume_commands_refuse_stopped_references_and_never_adopt_links() {
             .success()
     );
     assert!(!call(&home, &["volume", "rm", "unsafe"]).status.success());
+}
+
+#[test]
+fn unstarted_container_has_no_log_lines() {
+    let (directory, store, request) = fixture();
+    let home = directory.path().join("store");
+    store.create(request).unwrap();
+    for args in [
+        vec!["logs", "fixture"],
+        vec!["logs", "--tail", "-1", "fixture"],
+        vec!["container", "logs", "--tail", "many", "-t", "fixture"],
+    ] {
+        let all = success(&home, &args);
+        assert!(all.stdout.is_empty() && all.stderr.is_empty());
+    }
+}
+
+#[test]
+fn cp_stdout_tar_preserves_relative_names_and_binary_contents() {
+    use std::io::Read;
+    let (directory, store, request) = fixture();
+    let home = directory.path().join("store");
+    store.create(request).unwrap();
+    let tree = directory.path().join("reports");
+    fs::create_dir_all(tree.join("empty")).unwrap();
+    fs::write(tree.join("result"), b"data\0\xff").unwrap();
+    success(&home, &["cp", tree.to_str().unwrap(), "fixture:/reports"]);
+    for (source, prefix) in [("fixture:/reports", "reports/"), ("fixture:/reports/.", "")] {
+        let output = success(&home, &["container", "cp", source, "-"]);
+        let unpacked = tempfile::tempdir().unwrap();
+        tar::Archive::new(output.stdout.as_slice())
+            .unpack(unpacked.path())
+            .unwrap();
+        let root = unpacked.path().join(prefix);
+        assert!(root.join("empty").is_dir());
+        assert_eq!(fs::read(root.join("result")).unwrap(), b"data\0\xff");
+    }
+    let output = success(&home, &["cp", "fixture:/lower", "-"]);
+    let mut archive = tar::Archive::new(output.stdout.as_slice());
+    let mut entries = archive.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    assert_eq!(entry.path().unwrap(), Path::new("lower"));
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"image bytes\0\xff");
+    assert!(entries.next().is_none());
+    for source in ["fixture:/missing", "fixture:/lower/.", "fixture:/../lower"] {
+        let error = call(&home, &["cp", source, "-"]);
+        assert!(
+            !error.status.success() && error.stdout.is_empty(),
+            "{error:?}"
+        );
+    }
+    assert!(!directory.path().join("-").exists());
 }
 
 #[test]

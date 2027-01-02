@@ -40,7 +40,7 @@ enum NetworkCommand {
         #[arg(long)]
         no_trunc: bool,
     },
-    /// Show network settings and attached container addresses.
+    /// Show network settings and active container endpoints.
     Inspect {
         #[arg(required = true, num_args = 1..)]
         networks: Vec<String>,
@@ -114,6 +114,7 @@ pub(super) fn run(args: NetworkArgs) -> anyhow::Result<i32> {
                     .network_instances(&network.id)
                     .with_context(|| format!("list attachments for network {selector:?}"))?
                     .into_iter()
+                    .filter(|instance| instance.has_active_endpoint())
                     .map(|instance| {
                         let address = instance
                             .config

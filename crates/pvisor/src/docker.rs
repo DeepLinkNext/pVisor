@@ -46,7 +46,7 @@ mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
 mod logs;
-pub use logs::{LogOptions, LogStart};
+pub use logs::{ContainerLogOptions, LogOptions, LogStart};
 mod metadata;
 mod session;
 pub use session::ContainerProfile;
@@ -366,8 +366,8 @@ pub struct Create {
     /// the CLI selects bridge by default. Resolved to an exact name at creation.
     #[serde(default)]
     pub network_name: Option<String>,
-    /// Requested static IPv4; supported only on user-defined networks. Automatic
-    /// allocation is retained in peers until container removal, including stops.
+    /// Requested static IPv4 on a user-defined network. Without a request,
+    /// admission chooses an available address for each new owner.
     #[serde(default)]
     pub ipv4_address: Option<std::net::Ipv4Addr>,
     /// Optional same-host packet network. Requires network=true; all members
@@ -416,6 +416,12 @@ pub struct Instance<Backing = CachedImage> {
     pub image: Image<Backing>,
     /// Effective launch options.
     pub config: Create,
+    /// Immutable catalog identity, retained even if the named network is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    // The running compatibility view substitutes bound ports in config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_ports: Option<Vec<Port>>,
     /// Effective argv after entrypoint/CMD resolution.
     pub argv: Vec<String>,
     /// Effective launch environment.
@@ -446,6 +452,28 @@ pub struct Instance<Backing = CachedImage> {
     /// Automatic restarts since the last explicit start; manual restart resets it.
     #[serde(default)]
     pub restart_count: u32,
+}
+
+impl<B> Instance<B> {
+    /// TCP endpoints bound at observation time, excluding pending port requests.
+    pub fn published_ports(&self) -> &[Port] {
+        if self.has_active_endpoint() && self.requested_ports.is_some() {
+            &self.config.ports
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether this snapshot should report live network settings.
+    pub fn has_active_endpoint(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn port_bindings(&self) -> &[Port] {
+        self.requested_ports
+            .as_deref()
+            .unwrap_or(&self.config.ports)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -480,13 +508,29 @@ impl Output {
     /// A committed result survives owner exit; incomplete removal reports the
     /// container ID after thirty seconds.
     pub fn follow(
-        mut self,
+        self,
         generation: &str,
         stdout: &mut impl Write,
         stderr: &mut impl Write,
     ) -> anyhow::Result<i32> {
+        self.follow_until(generation, stdout, stderr, &|| false)?
+            .context("unexpected detach")
+    }
+
+    /// Like `follow`, but check for detachment before each drain. Detachment
+    /// returns `None` without waiting for exit or changing container lifetime.
+    pub fn follow_until(
+        mut self,
+        generation: &str,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+        detached: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Option<i32>> {
         let mut completed = None;
         loop {
+            if detached() {
+                return Ok(None);
+            }
             // Sample lengths before checking the generation. A successor publishes
             // its own generation before appending to the shared logs.
             let active = lease_active(&self.directory.join("owner.lock"))?
@@ -516,7 +560,7 @@ impl Output {
                         !active,
                         "container execution changed without a completion receipt"
                     );
-                    return Ok(137);
+                    return Ok(Some(137));
                 }
             };
             Self::drain(&mut self.stdout, limit.stdout, stdout)?;
@@ -527,7 +571,7 @@ impl Output {
                     && !catalogued
                     && self.store.retired_directory(&self.id).try_exists()?;
                 if !catalogued && !retired {
-                    return Ok(code);
+                    return Ok(Some(code));
                 }
                 if observed.elapsed() >= Duration::from_secs(30) {
                     if retired {
@@ -542,7 +586,7 @@ impl Output {
                     );
                 }
             } else if !active {
-                return Ok(137);
+                return Ok(Some(137));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1391,15 +1435,19 @@ impl Store {
         if let Some(name) = &config.name {
             check_new_container_name(name)?;
         }
-        if let Some(selector) = &config.network_name {
+        let network_id = if let Some(selector) = &config.network_name {
             ensure!(config.peers.is_none(), "conflicting network settings");
-            self.inspect_network(selector)?;
+            let id = self.inspect_network(selector)?.id;
+            // Image preparation may outlive the network selected by name.
+            config.network_name = Some(id.clone());
+            Some(id)
         } else {
             ensure!(
                 config.ipv4_address.is_none(),
                 "--ip requires a user-defined network"
             );
-        }
+            None
+        };
         let image = resolve(&config.image)?;
         require_native_platform(&image.platform)?;
         self.check_image_pool(&image)?;
@@ -1575,6 +1623,8 @@ impl Store {
             name,
             image,
             config,
+            network_id,
+            published_ports: Vec::new(),
             argv,
             env,
             cwd,
@@ -1667,7 +1717,6 @@ impl Store {
                 .mounts
                 .clone_from(&session.profile().config.mounts);
             require_native_platform(&instance.image.platform)?;
-            self.validate_network_attachment(&instance)?;
             let active = self.active(&instance)?;
             let starting = session.state() == crate::SessionState::Starting
                 && (active || !session.requires_live_owner());
@@ -2785,91 +2834,6 @@ fn bind_published_port(port: &Port) -> anyhow::Result<std::net::TcpListener> {
     })
 }
 
-#[derive(Default)]
-struct PublishedListeners {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    workers: Vec<std::thread::JoinHandle<io::Result<()>>>,
-}
-
-impl PublishedListeners {
-    fn start(
-        listeners: Vec<(std::net::TcpListener, u16)>,
-        endpoint: &Path,
-    ) -> anyhow::Result<Self> {
-        let mut publications = Self::default();
-        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for (listener, port) in listeners {
-            listener.set_nonblocking(true)?;
-            let endpoint = endpoint.to_owned();
-            let connections = connections.clone();
-            let stop = publications.stop.clone();
-            publications
-                .workers
-                .push(std::thread::Builder::new().spawn(move || {
-                    use std::os::fd::AsRawFd;
-                    use std::sync::atomic::Ordering;
-                    while !stop.load(Ordering::Acquire) {
-                        let (client, _) = match listener.accept() {
-                            Ok(client) => client,
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                let mut event = libc::pollfd {
-                                    fd: listener.as_raw_fd(),
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                };
-                                if unsafe { libc::poll(&mut event, 1, 20) } < 0 {
-                                    let error = io::Error::last_os_error();
-                                    if error.kind() != io::ErrorKind::Interrupted {
-                                        return Err(error);
-                                    }
-                                }
-                                continue;
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(error) => return Err(error),
-                        };
-                        // Accepted-socket inheritance differs across Unix platforms.
-                        if client.set_nonblocking(false).is_err() {
-                            continue;
-                        }
-                        if connections.fetch_add(1, Ordering::AcqRel) >= 32 {
-                            connections.fetch_sub(1, Ordering::AcqRel);
-                            continue;
-                        }
-                        let endpoint = endpoint.clone();
-                        let connections = connections.clone();
-                        std::thread::spawn(move || {
-                            let _ = forward(client, &endpoint, port);
-                            connections.fetch_sub(1, Ordering::AcqRel);
-                        });
-                    }
-                    Ok(())
-                })?);
-        }
-        Ok(publications)
-    }
-    fn check(&mut self) -> anyhow::Result<()> {
-        if let Some(index) = self.workers.iter().position(|worker| worker.is_finished()) {
-            self.workers
-                .swap_remove(index)
-                .join()
-                .map_err(|_| anyhow::anyhow!("published TCP listener panicked"))?
-                .context("published TCP listener failed")?;
-            bail!("published TCP listener exited unexpectedly");
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PublishedListeners {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-
 // Bound the extra polls to the initial fork restore window. Ordinary
 // starts and slow restores retain the existing 20 ms cadence.
 fn readiness_interval(fork: bool, elapsed: Duration) -> Duration {
@@ -2932,6 +2896,7 @@ fn run_owner_generation(
     let mut spawned = false;
     let mut reaped_owner = None;
     let mut running_since = None;
+    let mut capture = None;
     let result = (|| -> anyhow::Result<i32> {
         stages = staging::prepare(store, &instance)?;
         let mut listeners = Vec::new();
@@ -2949,30 +2914,13 @@ fn run_owner_generation(
             );
             current
                 .container_profile_mut()?
-                .config
-                .ports
+                .published_ports
                 .clone_from(&instance.config.ports);
             current.write()?;
             *session = current;
         }
-        let stdout = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(directory.join("stdout.log"))?;
-        let stderr = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(directory.join("stderr.log"))?;
-        let stderr_offset = stderr.metadata()?.len();
-        let mut log_clock = if instance.compose.is_some() {
-            logs::Clock::open(&directory, &stdout, &stderr)
-                .inspect_err(|e| eprintln!("Compose log timestamps unavailable: {e}"))
-                .ok()
-        } else {
-            None
-        };
+        let writer = logs::Capture::open(&directory, &instance.generation)?;
+        let stderr_offset = writer.stderr_offset();
         let mut command = Command::new(std::env::current_exe()?);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let ram = live_fork::inherited_ram(&directory)?;
@@ -2984,25 +2932,24 @@ fn run_owner_generation(
             .arg(&instance.id)
             .arg(&instance.generation)
             .stdin(Stdio::piped())
-            .stdout(stdout)
-            .stderr(stderr);
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
         let mut image = if directory.join("fork.json").try_exists()? {
             None
         } else {
             Some(store.open_image(&instance.image)?)
         };
-        let (_network, mut child) = spawn_vm(
+        let (mut network, mut child) = spawn_vm(
             command,
             &instance,
+            listeners,
             #[cfg(target_os = "linux")]
             image.as_mut(),
         )?;
         spawned = true;
+        capture = Some(writer.start(&mut child)?);
         let endpoint = socket(&instance)?;
-        // Close and join listeners before committing completion/releasing the
-        // owner lease. Stop must not acknowledge while a listener is still live.
-        let mut publications = PublishedListeners::start(listeners, &endpoint)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut prepared_running = if ram.is_some() {
             Some(live_fork::RunningRecord::prepare(store, session)?)
@@ -3012,15 +2959,17 @@ fn run_owner_generation(
         let started = Instant::now();
         let mut health = None;
         loop {
-            publications.check()?;
-            let status = child.try_wait()?;
-            if let Some(clock) = &mut log_clock
-                && let Err(error) = clock.observe()
-            {
-                eprintln!("Compose log timestamps unavailable: {error}");
-                log_clock = None;
+            if let Some(network) = &mut network {
+                network.check()?;
             }
-            if let Some(status) = status {
+            if capture
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                logs::finish_capture(&mut capture)?;
+            }
+            if let Some(status) = child.try_wait()? {
+                logs::finish_capture(&mut capture)?;
                 ensure!(
                     fs::read(directory.join(format!("boot-{}", instance.generation)))
                         .is_ok_and(|bytes| bytes == b"ready"),
@@ -3095,12 +3044,15 @@ fn run_owner_generation(
             std::thread::sleep(readiness_interval(restoring, started.elapsed()));
         }
     })();
+    // ChildGuard has closed the VM's pipe writers. Commit the final log offsets
+    // only after draining the pipes, including force-stop and error paths.
+    let drained = logs::finish_capture(&mut capture);
     settle_owner_generation(
         store,
         session,
         &instance,
         &mut stages,
-        result,
+        result.and_then(|code| drained.map(|()| code)),
         spawned,
         reaped_owner,
     )?;
@@ -3252,59 +3204,6 @@ fn validate_owner_lease(file: &File, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn forward(mut client: std::net::TcpStream, endpoint: &Path, port: u16) -> anyhow::Result<()> {
-    let mut stream = UnixStream::connect(endpoint)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    GuestFrameWrite::write_frame(&mut stream, &Request::Connect { port })?;
-    ensure!(
-        matches!(
-            GuestFrameRead::read_frame::<Reply>(&mut stream)?,
-            Reply::Ready
-        ),
-        "guest connection refused"
-    );
-    stream.set_read_timeout(None)?;
-    let mut input = client.try_clone()?;
-    let mut writer = stream.try_clone()?;
-    let upstream = std::thread::spawn(move || -> io::Result<()> {
-        let result = (|| {
-            let mut bytes = [0; 16384];
-            loop {
-                let size = input.read(&mut bytes)?;
-                if size == 0 {
-                    // An orderly half-close still allows the guest's reply.
-                    return GuestFrameWrite::write_frame(&mut writer, &control::StdinFrame::Eof {});
-                }
-                GuestFrameWrite::write_frame(
-                    &mut writer,
-                    &control::StdinFrame::Data {
-                        bytes: bytes[..size].to_vec(),
-                    },
-                )?;
-            }
-        })();
-        if result.is_err() {
-            // RST and failed input writes must wake the downstream reader now,
-            // rather than occupying a publication slot until the guest times out.
-            let _ = writer.shutdown(std::net::Shutdown::Both);
-        }
-        result
-    });
-    let result = (|| -> anyhow::Result<()> {
-        loop {
-            match GuestFrameRead::read_frame::<Reply>(&mut stream)? {
-                Reply::Output { stream: 1, bytes } => client.write_all(&bytes)?,
-                Reply::Exit { .. } => return Ok(()),
-                _ => bail!("invalid guest TCP tunnel response"),
-            }
-        }
-    })();
-    let _ = client.shutdown(std::net::Shutdown::Both);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    let _ = upstream.join();
-    result
-}
-
 fn prepare_resolver(
     rootfs: &Path,
     resolver: &Path,
@@ -3385,6 +3284,7 @@ fn private_lower_mutability(
 fn spawn_vm<Backing>(
     mut command: Command,
     instance: &Instance<Backing>,
+    listeners: Vec<(std::net::TcpListener, u16)>,
     #[cfg(target_os = "linux")] image: Option<&mut ImageRoot>,
 ) -> anyhow::Result<(Option<VmNetwork>, ChildGuard)> {
     use crate::env::runner::NETWORK_FD_ENV;
@@ -3420,7 +3320,7 @@ fn spawn_vm<Backing>(
             .transpose()?;
         let (transport, stream) = UnixStream::pair()?;
         transport.set_nonblocking(true)?;
-        network = Some(VmNetwork::start_with_io(config, move || {
+        network = Some(VmNetwork::start_with_tcp(config, listeners, move || {
             tokio::net::UnixStream::from_std(transport)
         })?);
         command.env(NETWORK_FD_ENV, stream.as_raw_fd().to_string());
@@ -3926,35 +3826,6 @@ mod tests {
     }
 
     #[test]
-    fn docker_publication_teardown_closes_listener_before_returning() {
-        let directory = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let publications =
-            PublishedListeners::start(vec![(listener, 8080)], &directory.path().join("guest.sock"))
-                .unwrap();
-        assert!(std::net::TcpListener::bind(address).is_err());
-        drop(publications);
-        let rebound = std::net::TcpListener::bind(address).unwrap();
-        assert_eq!(rebound.local_addr().unwrap(), address);
-    }
-    #[test]
-    fn docker_publication_worker_failure_retains_its_io_cause() {
-        let worker = std::thread::spawn(|| Err(io::Error::from(io::ErrorKind::PermissionDenied)));
-        while !worker.is_finished() {
-            std::thread::yield_now();
-        }
-        let mut publications = PublishedListeners::default();
-        publications.workers.push(worker);
-        let error = publications.check().unwrap_err();
-        assert!(error.to_string().contains("published TCP listener failed"));
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
     fn docker_published_port_conflict_identifies_endpoint_and_retains_io_error() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3971,67 +3842,6 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::AddrInUse
-        );
-    }
-
-    #[test]
-    fn docker_published_tcp_reset_cancels_the_guest_tunnel() {
-        use std::os::fd::AsRawFd;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("guest.sock");
-        let guest = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (accepted, _) = listener.accept().unwrap();
-        let (sent, received) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = guest.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            assert!(matches!(
-                GuestFrameRead::read_frame::<Request>(&mut stream).unwrap(),
-                Request::Connect { port: 8080 }
-            ));
-            GuestFrameWrite::write_frame(&mut stream, &Reply::Ready).unwrap();
-            assert!(matches!(
-                GuestFrameRead::read_frame::<control::StdinFrame>(&mut stream).unwrap(),
-                control::StdinFrame::Data { .. }
-            ));
-            sent.send(()).unwrap();
-            let error = GuestFrameRead::read_frame::<control::StdinFrame>(&mut stream).unwrap_err();
-            // Release a broken implementation's downstream reader before asserting.
-            let _ = GuestFrameWrite::write_frame(&mut stream, &Reply::Exit { code: 0 });
-            error.kind()
-        });
-        let forwarding = std::thread::spawn(move || forward(accepted, &path, 8080));
-        client.write_all(b"GET /unfinished HTTP/1.1\r\n").unwrap();
-        received.recv_timeout(Duration::from_secs(2)).unwrap();
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    client.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    (&linger as *const libc::linger).cast(),
-                    std::mem::size_of_val(&linger) as _,
-                )
-            },
-            0
-        );
-        drop(client);
-        let kind = server.join().unwrap();
-        let _ = forwarding.join().unwrap();
-        assert!(
-            matches!(
-                kind,
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-            ),
-            "reset did not cancel tunnel: {kind:?}"
         );
     }
 
@@ -4927,7 +4737,80 @@ mod tests {
         }
     }
     #[test]
-    fn docker_network_addresses_are_reserved_across_stops_and_released_on_removal() {
+    fn docker_dynamic_publication_keeps_the_requested_port_across_starts() {
+        let (_directory, store, _) = fixture();
+        store
+            .create_network(NetworkCreate {
+                name: "dev".into(),
+                subnet: Some("172.22.0.0/24".into()),
+                gateway: None,
+            })
+            .unwrap();
+        let mut config = request();
+        config.network = true;
+        config.network_name = Some("dev".into());
+        config.ipv4_address = Some("172.22.0.19".parse().unwrap());
+        config
+            .ports
+            .push(parse_port_mapping("127.0.0.1::8000").unwrap());
+        config
+            .ports
+            .push(parse_port_mapping("127.0.0.1:45678:8000").unwrap());
+        let instance = store.create(config).unwrap();
+        let mut session = store.selected_session(&instance).unwrap();
+        let inspect = |session: &ContainerSession| {
+            let instance = session.clone().into_instance().unwrap();
+            let row = store
+                .container_metadata(&Container::Image(Box::new(instance)))
+                .unwrap();
+            assert_eq!(
+                row["HostConfig"]["PortBindings"]["8000/tcp"],
+                serde_json::json!([
+                    {"HostIp":"127.0.0.1","HostPort":""},
+                    {"HostIp":"127.0.0.1","HostPort":"45678"}
+                ])
+            );
+            let network = &row["NetworkSettings"]["Networks"]["dev"];
+            assert_eq!(network["IPAMConfig"]["IPv4Address"], "172.22.0.19");
+            if session.state() != crate::SessionState::Running {
+                assert_eq!(row["NetworkSettings"]["Ports"], serde_json::json!({}));
+                assert_eq!(network["IPAddress"], "");
+                assert_eq!(network["Gateway"], "");
+            }
+            row
+        };
+        inspect(&session);
+        for assigned in [41001, 41002] {
+            session = session.transition(Transition::Start).unwrap();
+            inspect(&session);
+            assert_eq!(
+                session.clone().into_instance().unwrap().config.ports[0].host,
+                0
+            );
+            let profile = session.container_profile_mut().unwrap();
+            assert!(profile.published_ports.is_empty());
+            profile.published_ports.clone_from(&profile.config.ports);
+            profile.published_ports[0].host = assigned;
+            session = session.transition(Transition::Ready).unwrap();
+            let row = inspect(&session);
+            let ports = &row["NetworkSettings"]["Ports"]["8000/tcp"];
+            assert_eq!(ports[0]["HostPort"], assigned.to_string());
+            assert_eq!(ports[1]["HostPort"], "45678");
+            assert_eq!(
+                row["NetworkSettings"]["Networks"]["dev"]["IPAddress"],
+                "172.22.0.19"
+            );
+            assert_eq!(
+                session.clone().into_instance().unwrap().config.ports[0].host,
+                assigned
+            );
+            session = session.transition(Transition::Exit(0)).unwrap();
+            inspect(&session);
+        }
+    }
+
+    #[test]
+    fn docker_network_addresses_are_exclusive_during_start_and_released_on_exit() {
         let (_directory, store, _) = fixture();
         let net = store
             .create_network(NetworkCreate {
@@ -4944,7 +4827,7 @@ mod tests {
             cfg.ipv4_address = ip.map(|ip| ip.parse().unwrap());
             cfg
         };
-        let a = store.create(config("web", None)).unwrap();
+        let mut a = store.create(config("web", None)).unwrap();
         assert!(store.create(config("WEB", None)).is_err());
         let b = store.create(config("client", None)).unwrap();
         assert_eq!(
@@ -4955,6 +4838,7 @@ mod tests {
             a.config.peers.as_ref().unwrap().address,
             b.config.peers.as_ref().unwrap().address
         );
+        store.transition(&mut a, Transition::Start).unwrap();
         assert!(
             store
                 .create(config("duplicate", Some("172.22.0.2")))
@@ -4964,15 +4848,85 @@ mod tests {
         assert!(store.create(config("router", Some("172.22.0.1"))).is_err());
         assert!(store.remove_network("dev", true).is_err());
         assert_eq!(store.network_instances(&net.id).unwrap().len(), 2);
-        store.remove(&a.id, false).unwrap();
+        store.transition(&mut a, Transition::Exit(0)).unwrap();
         let c = store.create(config("replacement", None)).unwrap();
         assert_eq!(
             c.config.peers.as_ref().unwrap().address,
             "172.22.0.2".parse::<std::net::Ipv4Addr>().unwrap()
         );
-        store.remove(&b.id, false).unwrap();
-        store.remove(&c.id, false).unwrap();
         store.remove_network("dev", false).unwrap();
+        assert!(
+            store
+                .start(&a.id)
+                .unwrap_err()
+                .to_string()
+                .contains(&net.id)
+        );
+        for instance in [a, b, c] {
+            store.remove(&instance.id, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn docker_network_static_address_has_one_owner_across_retries() -> anyhow::Result<()> {
+        let (_dir, store, _) = fixture();
+        let net = store.create_network(NetworkCreate {
+            name: "dev".into(),
+            subnet: Some("172.22.0.0/24".into()),
+            gateway: None,
+        })?;
+        let create = |name: &str| {
+            let mut cfg = request();
+            cfg.name = Some(name.into());
+            cfg.network = true;
+            cfg.network_name = Some(net.id.clone());
+            cfg.ipv4_address = Some("172.22.0.20".parse().unwrap());
+            cfg.restart = RestartPolicy::OnFailure { max_retries: 1 };
+            store.create(cfg)
+        };
+        let a = create("one")?;
+        let b = create("two")?;
+        let admit = |instance: &Instance, lease: &File| {
+            let _guard = store.lock()?;
+            store
+                .selected_session(instance)?
+                .admit_generation(&store, Admission::NewOwner(lease, Default::default()))
+        };
+        let lease = acquire_lease(&store.directory(&a.id).join("owner.lock"))?;
+        let mut session = admit(&a, &lease)?;
+        let conflict = || -> anyhow::Result<()> {
+            let second = acquire_lease(&store.directory(&b.id).join("owner.lock"))?;
+            let error = admit(&b, &second)
+                .err()
+                .context("duplicate start succeeded")?;
+            assert!(error.to_string().contains("172.22.0.20"));
+            assert_eq!(store.resolve(&b.id)?.state, "created");
+            assert!(store.remove_network("dev", true).is_err());
+            Ok(())
+        };
+        conflict()?;
+        store.advance_session(&mut session, Transition::Ready)?;
+        conflict()?;
+        session = finish_session(&store, session, 7, None)?;
+        conflict()?;
+        store.advance_session(&mut session, Transition::Backoff)?;
+        conflict()?;
+        {
+            let _guard = store.lock()?;
+            session = session.admit_generation(&store, Admission::AutomaticRetry)?;
+        }
+        conflict()?;
+        finish_session(&store, session, 0, None)?;
+        drop(lease);
+        let second = acquire_lease(&store.directory(&b.id).join("owner.lock"))?;
+        let next = admit(&b, &second)?;
+        assert_eq!(
+            next.profile().config.peers.as_ref().unwrap().address,
+            b.config.ipv4_address.unwrap()
+        );
+        store.remove(&a.id, false)?;
+        assert!(store.remove_network("dev", false).is_err());
+        Ok(())
     }
 
     #[test]

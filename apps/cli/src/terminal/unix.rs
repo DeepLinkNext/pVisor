@@ -29,7 +29,7 @@ impl Terminal {
         }
         ensure!(
             unsafe { libc::isatty(0) } == 1,
-            "the input device is not a TTY"
+            "the input device is not a TTY; for piped input use -i instead of -it"
         );
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         ensure!(

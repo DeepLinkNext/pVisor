@@ -57,6 +57,21 @@ fn invalid_run_does_not_leave_anonymous_volumes(
 }
 
 #[test]
+fn port_rejects_invalid_selectors_before_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    for port in ["0", "65536", "80/udp", "80/tcp/tcp", "1234:80", "+80"] {
+        for args in [
+            vec!["port", "web", port],
+            vec!["container", "port", "web", port],
+        ] {
+            let error = invoke(temp.path(), &args, 2);
+            assert!(error.contains("TCP guest port"), "{error}");
+        }
+    }
+    assert!(!temp.path().join("store").exists());
+}
+
+#[test]
 fn version_is_local_and_does_not_claim_a_docker_engine() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

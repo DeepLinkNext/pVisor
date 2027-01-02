@@ -21,10 +21,13 @@ mod build;
 mod builder;
 mod compose;
 mod container;
+mod detach;
 mod format;
 mod image;
+mod log_time;
 mod maintenance;
 mod network;
+mod port;
 mod progress;
 mod query;
 mod run;
@@ -92,8 +95,10 @@ pub(super) enum DockerCommand {
     Rmi(RemoveImages),
     Tag(Tag),
     Untag(Untag),
+    Attach(Attach),
     Exec(Exec),
     Ps(List),
+    Port(port::PortArgs),
     Start(Start),
     Stop(Stop),
     Rm(Remove),
@@ -147,6 +152,7 @@ pub(super) enum ContainerCommand {
         override_usage = "pvisor container run [OPTIONS] IMAGE [COMMAND] [ARG...]\n  pvisor container run [OPTIONS] @host|@root [COMMAND] [ARG...]"
     )]
     Run(Box<ContainerArgs>),
+    Attach(Attach),
     Exec(Exec),
     /// Export a stopped container's filesystem as a tar archive.
     Export {
@@ -157,6 +163,7 @@ pub(super) enum ContainerCommand {
     },
     #[command(visible_alias = "list", visible_alias = "ps")]
     Ls(List),
+    Port(port::PortArgs),
     Start(Start),
     Stop(Stop),
     #[command(visible_alias = "remove")]
@@ -220,8 +227,10 @@ impl DockerCommand {
                 | ContainerCommand::Inspect(_)
                 | ContainerCommand::Resume { .. }) => Self::Container { command },
                 ContainerCommand::Run(args) => Self::Run(args),
+                ContainerCommand::Attach(args) => Self::Attach(args),
                 ContainerCommand::Exec(args) => Self::Exec(args),
                 ContainerCommand::Ls(args) => Self::Ps(args),
+                ContainerCommand::Port(args) => Self::Port(args),
                 ContainerCommand::Start(args) => Self::Start(args),
                 ContainerCommand::Stop(args) => Self::Stop(args),
                 ContainerCommand::Rm(args) => Self::Rm(args),
@@ -291,6 +300,8 @@ pub(super) struct ContainerArgs {
     /// Run in the background and print the container ID.
     #[arg(short, long)]
     detach: bool,
+    #[command(flatten)]
+    connection: Connection,
     /// Remove an image container and anonymous volumes on exit. Not for @host, @root or :stage; review changes before rm.
     #[arg(long)]
     rm: bool,
@@ -457,6 +468,8 @@ impl ContainerArgs {
         for (flag, given) in [
             ("--platform", self.platform.is_some()),
             ("--detach", self.detach),
+            ("--detach-keys", self.connection.detach_keys.is_some()),
+            ("--sig-proxy", !self.connection.sig_proxy),
             ("--user", self.user.is_some()),
             ("--entrypoint", self.entrypoint.is_some()),
             ("--publish", !self.ports.is_empty()),
@@ -674,7 +687,7 @@ pub(super) struct List {
     /// Omit column names from table output.
     #[arg(long)]
     noheading: bool,
-    /// Filter results by KEY=VALUE.
+    /// Filter by KEY=VALUE, e.g. publish=8080/tcp or network=dev.
     #[arg(short = 'f', long = "filter")]
     filters: Vec<String>,
     /// Format each row as json or with a template.
@@ -706,11 +719,36 @@ pub(super) struct ListImages {
 /// Fetch the logs of a container.
 #[derive(Debug, Args)]
 pub(super) struct Logs {
+    /// Include the Docker log details field (empty without logging attributes).
+    #[arg(long)]
+    details: bool,
     /// Follow log output.
     #[arg(short, long)]
     follow: bool,
+    /// Replay the last N lines or all. With -f, 0 shows only new output.
+    #[arg(
+        short = 'n',
+        long,
+        value_name = "N",
+        default_value = "all",
+        allow_negative_numbers = true
+    )]
+    tail: String,
+    /// Prefix each line with its UTC capture timestamp.
+    #[arg(short = 't', long)]
+    timestamps: bool,
+    /// Include lines since an RFC3339 timestamp, Unix seconds or duration ago (e.g. 10m).
+    #[arg(long, value_parser = log_time::parse, value_name = "TIME", allow_hyphen_values = true)]
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Include lines through TIME and stop following at that deadline.
+    #[arg(long, value_parser = log_time::parse, value_name = "TIME", allow_hyphen_values = true)]
+    until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Show only the execution selected when this command starts.
+    #[arg(long)]
+    latest_run: bool,
     container: String,
 }
+
 #[derive(Debug, Args)]
 pub(super) struct Inspect {
     /// Format each result as json or with a template.
@@ -776,13 +814,37 @@ pub(super) struct Restart {
 pub(super) struct Copy {
     /// Host path or CONTAINER:PATH.
     source: String,
-    /// Path on the other side of the copy.
+    /// Destination path, or - to write a container file or directory as tar to stdout.
     destination: String,
+}
+
+#[derive(Debug, Args)]
+struct Connection {
+    /// Override the terminal escape sequence (default: ctrl-p,ctrl-q).
+    #[arg(long)]
+    detach_keys: Option<detach::Keys>,
+    /// Forward host signals to the container.
+    #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    sig_proxy: bool,
+}
+
+/// Connect to the running container's main process without replaying logs.
+#[derive(Debug, Args)]
+pub(super) struct Attach {
+    #[command(flatten)]
+    connection: Connection,
+    /// Do not attach standard input.
+    #[arg(long)]
+    no_stdin: bool,
+    container: String,
 }
 
 /// Run a command in a container or a live Linux Host sandbox.
 #[derive(Debug, Args)]
 pub(super) struct Exec {
+    /// Override the terminal escape sequence (default: ctrl-p,ctrl-q).
+    #[arg(long)]
+    detach_keys: Option<detach::Keys>,
     /// Keep standard input open.
     #[arg(short, long)]
     interactive: bool,
@@ -908,7 +970,9 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
         }
         DockerCommand::Kill(args) => container::kill(args, grouped),
         DockerCommand::Ps(args) => query::containers(args),
+        DockerCommand::Port(args) => port::run(args),
         DockerCommand::Run(args) => run::start(*args),
+        DockerCommand::Attach(args) => run::attach(args),
         DockerCommand::Exec(args) => container::exec(args, grouped),
         DockerCommand::Rmi(args) => image::rmi(Store::discover()?, args),
         DockerCommand::Start(args) => container::start(args),

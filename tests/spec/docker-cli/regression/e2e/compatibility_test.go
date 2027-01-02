@@ -257,8 +257,7 @@ func TestLogsFollowStreamsBeforeExitAndFinishes(t *testing.T) {
 // Source: system/500-networking.bats (loopback TCP publication/netcat payload).
 func TestTCPPublicationPreservesHalfClose(t *testing.T) {
 	e := newEngine(t)
-	e.want(0, "", "run", "-d", "--name", e.name, "-p", "127.0.0.1:0:8080", e.image, "busybox", "nc", "-lk", "-s", "127.0.0.1", "-p", "8080", "-e", "cat")
-	e.echoReady()
+	e.startEcho("127.0.0.1:0")
 	e.echo(e.publishedAddress(), strings.Repeat("published\n", 256))
 }
 

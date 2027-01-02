@@ -116,7 +116,9 @@ pub(super) fn serve(stream: &mut impl Duplex, request: FileRequest) -> io::Resul
                 match GuestFrameRead::read_frame::<StdinFrame>(stream)? {
                     StdinFrame::Data { bytes } => output.write_all(&bytes)?,
                     StdinFrame::Eof {} => break,
-                    StdinFrame::Resize { .. } => return Err(io::Error::other("file has no PTY")),
+                    StdinFrame::Resize { .. } | StdinFrame::Detach {} => {
+                        return Err(io::Error::other("file has no PTY"));
+                    }
                 }
             }
             output.set_permissions(permission)?;

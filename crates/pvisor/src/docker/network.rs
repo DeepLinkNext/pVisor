@@ -30,7 +30,8 @@ pub struct Network {
 /// Request to create one private IPv4 /24 network.
 #[derive(Clone, Debug)]
 pub struct NetworkCreate {
-    /// Unique Docker-style network name. bridge, host and none are reserved.
+    /// Unique Docker-style name. bridge, host, none, 64-hex IDs and existing
+    /// network ID prefixes are reserved.
     pub name: String,
     /// Optional RFC1918 or 192.0.2.0/24 subnet. Omission chooses a free /24
     /// from 172.18.0.0–172.31.255.0, avoiding existing networks in this store.
@@ -85,6 +86,10 @@ pub(super) fn key(network: &Network) -> &str {
     &network.id[..24]
 }
 
+fn full_id(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 impl Store {
     fn network_catalog(&self) -> anyhow::Result<Vec<Network>> {
         let path = self.root.join("networks.json");
@@ -109,8 +114,7 @@ impl Store {
         for network in &catalog.networks {
             ensure!(
                 valid_name(&network.name)
-                    && network.id.len() == 64
-                    && network.id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && full_id(&network.id)
                     && names.insert(&network.name)
                     && ids.insert(&network.id),
                 "invalid network identity"
@@ -192,14 +196,21 @@ impl Store {
 
     fn resolve_network(&self, selector: &str) -> anyhow::Result<Network> {
         let networks = self.network_catalog()?;
-        if let Some(network) = networks.iter().find(|n| n.name == selector) {
-            return Ok(network.clone());
+        // Never fall back to a legacy name on a retry after the original ID was removed.
+        if full_id(selector) {
+            return networks
+                .into_iter()
+                .find(|n| n.id == selector)
+                .context("network not found");
         }
         let mut matches = networks
             .into_iter()
-            .filter(|n| !selector.is_empty() && n.id.starts_with(selector));
+            .filter(|n| n.name == selector || (!selector.is_empty() && n.id.starts_with(selector)));
         let network = matches.next().context("network not found")?;
-        ensure!(matches.next().is_none(), "ambiguous network ID");
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous network selector; use a full network ID"
+        );
         Ok(network)
     }
 
@@ -210,7 +221,8 @@ impl Store {
         self.network_catalog()
     }
 
-    /// Resolve a network by exact name or unique nonempty ID prefix.
+    /// A 64-hex selector is an ID only. Other selectors must uniquely match
+    /// a name or nonempty ID prefix.
     /// Unknown or ambiguous selectors fail without changing network state.
     pub fn inspect_network(&self, selector: &str) -> anyhow::Result<Network> {
         let _guard = self.lock()?;
@@ -218,7 +230,8 @@ impl Store {
     }
 
     /// Create one network atomically. Duplicate names, overlapping subnets,
-    /// reserved names and unsupported IPAM fail without publishing a definition.
+    /// reserved names, names shadowing ID prefixes and unsupported IPAM fail
+    /// without publishing a definition.
     /// Socket transport starts only when an attached container starts.
     pub fn create_network(&self, request: NetworkCreate) -> anyhow::Result<Network> {
         self.create_project_network(request, None)
@@ -240,6 +253,10 @@ impl Store {
         ensure!(
             !networks.iter().any(|n| n.name == request.name),
             "network name already exists"
+        );
+        ensure!(
+            !full_id(&request.name) && !networks.iter().any(|n| n.id.starts_with(&request.name)),
+            "network name conflicts with a network ID; choose a non-ID name"
         );
         let cidr = if let Some(cidr) = request.subnet {
             subnet(&cidr)?;
@@ -276,7 +293,7 @@ impl Store {
         Ok(network)
     }
 
-    /// List attached containers, including stopped address reservations.
+    /// List containers configured for this network, including inactive references.
     /// Returns existing Instance contracts; observations are not VM liveness proof.
     pub fn network_instances(&self, selector: &str) -> anyhow::Result<Vec<Instance>> {
         let _guard = self.lock()?;
@@ -288,8 +305,8 @@ impl Store {
             .collect())
     }
 
-    /// Remove an unused user-defined network. Built-ins and networks with any
-    /// container attachment (including stopped containers) are refused. Force
+    /// Remove an unused user-defined network. Built-ins, live endpoints and
+    /// project networks with retained members are protected. Force
     /// ignores a missing selector only; it never disconnects or kills containers.
     /// Catalog serialization fences concurrent create/attach/remove operations.
     pub fn remove_network(&self, selector: &str, force: bool) -> anyhow::Result<()> {
@@ -325,10 +342,18 @@ impl Store {
         network: &Network,
     ) -> anyhow::Result<()> {
         ensure!(!network.builtin, "built-in networks cannot be removed");
-        ensure!(
-            !self.all()?.iter().any(|i| attached(i, network)),
-            "network has attached containers"
-        );
+        for instance in self.all()? {
+            if attached(&instance, network)
+                && (network.compose_project.is_some() || self.holds_address(&instance)?)
+            {
+                bail!(
+                    "network has attached containers: {} ({}); list them with pvisor ps -a --filter network={}",
+                    instance.name,
+                    instance.state,
+                    network.id
+                );
+            }
+        }
         self.save_networks(
             networks
                 .into_iter()
@@ -337,8 +362,64 @@ impl Store {
         )
     }
 
-    // Called while the container catalog lock is held. Existing containers keep
-    // their address until removal; failed creation publishes no reservation.
+    // One owner holds the lease across the terminal -> backoff -> retry gap.
+    // Observation already projects abandoned running owners as exited.
+    fn holds_address(&self, instance: &Instance) -> anyhow::Result<bool> {
+        Ok(match instance.state.as_str() {
+            "created" => instance.compose.is_some(),
+            "exited" => self.active(instance)?,
+            _ => true,
+        })
+    }
+
+    // Called under the catalog lock. Prefer distinct provisional addresses
+    // for concurrent creates, but only an admitted execution owns one.
+    fn select_address(
+        &self,
+        network: &Network,
+        requested: Option<Ipv4Addr>,
+        existing: &[Instance],
+    ) -> anyhow::Result<Ipv4Addr> {
+        let mut taken = std::collections::BTreeSet::new();
+        let mut provisional = std::collections::BTreeSet::new();
+        for instance in existing {
+            let Some(peer) = instance
+                .config
+                .peers
+                .as_ref()
+                .filter(|p| p.network == key(network))
+            else {
+                continue;
+            };
+            if self.holds_address(instance)? {
+                taken.insert(peer.address);
+            } else if instance.state == "created" {
+                provisional.insert(peer.address);
+            }
+        }
+        if let Some(address) = requested {
+            ensure!(
+                usable(address, network),
+                "--ip must be a usable non-gateway address in network subnet"
+            );
+            ensure!(
+                !taken.contains(&address),
+                "IPv4 address already allocated: {address} on network {}",
+                network.name
+            );
+            return Ok(address);
+        }
+        let base = subnet(network.subnet.as_deref().context("missing subnet")?)?;
+        let mut available = (1..=254)
+            .map(|last| Ipv4Addr::from(u32::from(base) + last))
+            .filter(|ip| usable(*ip, network) && !taken.contains(ip));
+        available
+            .clone()
+            .find(|ip| !provisional.contains(ip))
+            .or_else(|| available.next())
+            .context("network has no free IPv4 addresses")
+    }
+
     pub(super) fn assign_network(
         &self,
         config: &mut Create,
@@ -397,26 +478,7 @@ impl Store {
                             .any(|new| alias.eq_ignore_ascii_case(new)))),
             "container DNS name already allocated on network"
         );
-        let taken: std::collections::BTreeSet<_> = existing
-            .iter()
-            .filter_map(|i| i.config.peers.as_ref())
-            .filter(|p| p.network == key(&network))
-            .map(|p| p.address)
-            .collect();
-        let address = if let Some(address) = config.ipv4_address {
-            ensure!(
-                usable(address, &network),
-                "--ip must be a usable non-gateway address in network subnet"
-            );
-            ensure!(!taken.contains(&address), "IPv4 address already allocated");
-            address
-        } else {
-            let base = subnet(network.subnet.as_deref().context("missing subnet")?)?;
-            (1..=254)
-                .map(|last| Ipv4Addr::from(u32::from(base) + last))
-                .find(|ip| usable(*ip, &network) && !taken.contains(ip))
-                .context("network has no free IPv4 addresses")?
-        };
+        let address = self.select_address(&network, config.ipv4_address, &existing)?;
         let peers = crate::PeerNetworkSettings {
             network: key(&network).into(),
             address,
@@ -428,23 +490,48 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn validate_network_attachment(&self, instance: &Instance) -> anyhow::Result<()> {
-        if let Some(selector) = &instance.config.network_name {
-            let network = self.resolve_network(selector)?;
-            if instance.config.network {
-                let peers = instance
-                    .config
-                    .peers
-                    .as_ref()
-                    .context("missing resolved network attachment")?;
-                ensure!(
-                    peers.network == key(&network)
-                        && usable(peers.address, &network)
-                        && Some(peers.gateway) == network.gateway,
-                    "container network attachment no longer matches its network"
-                );
-            }
+    // The caller publishes the selected address and Starting state together
+    // before releasing the catalog lock. No separate release record can go stale.
+    pub(super) fn acquire_network(
+        &self,
+        id: &str,
+        profile: &mut ContainerProfile,
+    ) -> anyhow::Result<()> {
+        let config = &mut profile.config;
+        let Some(name) = &config.network_name else {
+            return Ok(());
+        };
+        if !config.network {
+            ensure!(
+                name == "none" && config.peers.is_none(),
+                "invalid offline network attachment"
+            );
+            return Ok(());
         }
+        let peers = config
+            .peers
+            .as_mut()
+            .context("missing resolved network attachment")?;
+        let network = self
+            .network_catalog()?
+            .into_iter()
+            .find(|n| {
+                n.name == *name
+                    && peers.network == key(n)
+                    && profile.network_id.as_ref().is_none_or(|id| n.id == *id)
+            })
+            .with_context(|| {
+                let expected = profile.network_id.as_deref().unwrap_or(&peers.network);
+                format!("network not found: {name} ({expected}); recreate the container to select another network")
+            })?;
+        ensure!(
+            usable(peers.address, &network) && Some(peers.gateway) == network.gateway,
+            "container network attachment no longer matches its network"
+        );
+        let mut existing = self.all()?;
+        existing.retain(|i| i.id != id);
+        peers.address = self.select_address(&network, config.ipv4_address, &existing)?;
+        profile.network_id = Some(network.id);
         Ok(())
     }
 }
@@ -473,6 +560,41 @@ mod tests {
             subnet: cidr.map(str::to_owned),
             gateway: None,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::custom_prefix(8)]
+    #[case::short(12)]
+    #[case::long_prefix(24)]
+    #[case::full(64)]
+    fn network_id_cannot_be_shadowed_by_a_name(#[case] length: usize) {
+        let (_directory, store) = store();
+        let original = store.create_network(create("original", None)).unwrap();
+        let selector = &original.id[..length];
+        assert!(store.create_network(create(selector, None)).is_err());
+        assert_eq!(store.inspect_network(selector).unwrap().id, original.id);
+
+        // Reproduce a catalog written before conflicting names were rejected.
+        let other = store.create_network(create("other", None)).unwrap();
+        let mut networks = store.networks().unwrap();
+        networks.iter_mut().find(|n| n.id == other.id).unwrap().name = selector.into();
+        store.save_networks(networks).unwrap();
+        if length == 64 {
+            assert_eq!(store.inspect_network(selector).unwrap().id, original.id);
+            store.remove_network(selector, false).unwrap();
+            store.remove_network(selector, true).unwrap();
+            assert!(store.inspect_network(selector).is_err());
+            assert!(store.create_network(create(selector, None)).is_err());
+        } else {
+            assert!(store.inspect_network(selector).is_err());
+            assert!(store.network_instances(selector).is_err());
+            assert!(store.remove_network(selector, true).is_err());
+            assert_eq!(
+                store.inspect_network(&original.id).unwrap().name,
+                "original"
+            );
+        }
+        assert_eq!(store.inspect_network(&other.id).unwrap().name, selector);
     }
 
     #[test]

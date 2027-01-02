@@ -82,6 +82,18 @@ does not launch a workload, pull an image, contact an external service or
 create a Session, container or daemon. It can start short-lived sandbox probes
 and create an empty VM. It does not change installation or device permissions.
 
+For a first image run on Linux x86_64 or Apple Silicon, gate the download on
+the local VM probe:
+
+```bash
+pvisor doctor --check-vm && pvisor run --rm --network none alpine:3.20 echo hello
+```
+
+`--check-vm` returns `1` after writing the report if empty VM creation did not
+pass (including unsupported probes) or firmware was not found. It works with
+`--json` or `--verbose`. It does not require Linux Host staging or verify boot.
+The host may download Alpine; the guest has no network. Expect `hello`.
+
 After `hello`, try [keeping one file on Apple Silicon](../../docs/src/en/start/first-run.md#macos-stage)
 or [staging a Linux bind](../../docs/src/en/start/first-run.md#docker-stage).
 On Apple Silicon, `pvisor run --help` shows the VM example offline. Keep
@@ -91,7 +103,7 @@ On Apple Silicon, `pvisor run --help` shows the VM example offline. Keep
 `pvisor doctor --json` writes one schema-1 object (`operation: "doctor"`,
 `cli_version`, `platform`, `architecture`, `scope`, `checks`, `host_checks_passed`,
 `vm`, `next_steps`). `host_checks_passed` requires all five local checks to be
-available; it is independent of VM firmware and does not certify a launch. Exit `0`
+available; it is independent of VM firmware and does not certify a launch. Without `--check-vm`, exit `0`
 means the report was written, not that a launch will succeed. Output errors
 return `1`, invalid operands `2` and unknown options `125`.
 
@@ -949,6 +961,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--sort repository` |
 | `tag`, `untag` | `IMAGE NAME...` to add tags, `IMAGE [NAME...]` to drop some or all; also under `image` |
 | `container exists`, `image exists` | One local selector; exit 0 if present, 1 if absent, 125 on lookup error |
+| `port`, `container port` | `CONTAINER [PRIVATE_PORT[/tcp]]` lists active TCP mappings, or just the host addresses for one guest port |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
 | `image df` | `--json`; format, revisions, objects, pool/projection bytes and roots |
@@ -960,12 +973,12 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `start` | Multiple container names/IDs, or `-a/--attach` with exactly one inactive container |
 | `stop` | Multiple names/IDs, `-t/--timeout/--time`, `-s/--signal` |
 | `rm` | Multiple names/IDs, `-f`, `-v`; `-t/--time/--timeout` with `-f` sets graceful seconds (0–86400, default 0) |
-| `logs` | One container, `-f` |
+| `logs` | One container, `-f`, `-n/--tail N` or `--tail all`, `-t/--timestamps`, `--since`, `--until`, `--details`, `--latest-run` |
 | `network` | `create --driver bridge --subnet --gateway`, `ls -q --no-trunc`, `inspect`, `rm -f` |
 | `volume` | `create [-d local] [NAME]`, `ls [-q] [--format]`, `inspect [-f/--format] NAME...`, `rm NAME...` |
 | `container inspect`, `image inspect` | Multiple selectors, `-f/--format`; default JSON array |
 | `restart`, `wait` | Multiple container selectors; restart has `-t/--timeout` |
-| `cp` | `HOST_PATH CONTAINER:PATH` or the reverse; files/directories in live or stopped containers, bounded below |
+| `cp` | `HOST_PATH CONTAINER:PATH` or the reverse; `CONTAINER:PATH -` for tar output; files/directories in live or stopped containers, bounded below |
 
 `images REPOSITORY` lists all tags, including Docker Hub aliases and the local
 short-name fallback. A tag or a `RepoDigests` entry from `image inspect` selects
@@ -1024,8 +1037,12 @@ RAM. `run --memory=0 IMAGE` selects the default VM size, not unlimited memory.
 Public IPv4 TCP/DNS egress uses existing OverlayNet policy; general UDP,
 IPv6 and host networking are not implemented. Cross-container networking is
 available on the default shared `bridge` and user-defined networks below.
-Default bridge has no container-name DNS; user-defined networks do. `-p` publishes TCP through the owning VM's guest control
-transport; omitted host addresses bind `0.0.0.0`, matching Docker syntax.
+Default bridge has no container-name DNS; user-defined networks do. `-p`
+publishes TCP to the VM's network address through OverlayNet. Bind the service
+to that address or `0.0.0.0`, not guest `127.0.0.1`. The application sees
+the virtual gateway as the source, not the original client. Omitted host
+addresses bind `0.0.0.0`; use `-p 127.0.0.1::8000` for a host-local port
+allocated afresh at each start, then query `pvisor port NAME 8000`.
 An exposed image port does not publish itself.
 
 Directory bind mounts require an existing source. Named and anonymous volumes
@@ -1106,7 +1123,29 @@ Foreground `run` returns the initial generation's exit status and output.
 `start -a CONTAINER` starts a stopped container, forwards signals and streams
 only that generation's stdout and stderr. It returns the workload's exit status,
 does not attach stdin, and rejects a running or already-starting container.
-`logs` continues to show accumulated output across generations. Use `-d` for
+`logs` continues to show accumulated output across generations. On Unix,
+`logs --tail 100 NAME` limits the initial replay to 100 lines in total;
+`logs -n 0 -f NAME` follows only new bytes. The default is `--tail all`;
+negative or non-integer counts also select all lines, as in Docker.
+Image executions replay stdout and stderr in the order the owner read
+them, preserving each channel. This is not a guarantee of guest syscall order.
+Use the pVisor extension `logs --latest-run worker` to exclude previous attempts, including
+automatic retries. This pins the execution selected at lookup, even with `-f`.
+
+`pvisor logs -t --since 10m --tail 50 worker` takes the last 50 lines, then
+shows those from the past ten minutes with UTC capture timestamps. Both
+time bounds are inclusive. They accept RFC3339, local dates or date-times,
+Unix seconds with optional fractions, and durations such as `1h20m` or
+`1.5s`. `--until` also bounds following. `--details` includes the empty
+attribute field; no log driver labels or environment values are attached.
+Lines captured together may share a timestamp. A line spanning reads keeps
+the timestamp of its first byte.
+
+Image logs require the capture index. Unindexed image logs are not migrated
+or replayed; a container with such output cannot append another run. Staged
+captures already name one execution and have no timestamps or details.
+
+Use `-d` for
 services whose owner should continue retries independently of the frontend.
 Created/unstarted containers return zero because they are not running; this
 does not certify that a command ran. Per-generation private completion
@@ -1119,9 +1158,17 @@ secrets. It omits host PID/cgroup quota claims and private VM/control/pool backi
 Labels inherit image defaults; explicit repeated keys use their last value.
 Compose-generated labels remain metadata, not ownership authority.
 
+`HostConfig.PortBindings` preserves requested host ports (`""` for dynamic
+allocation). `NetworkSettings.Ports`, `ps` and `port` report only active
+publications. After stop, `NetworkSettings.Ports` is `{}` and the per-network
+`IPAddress` and `Gateway` are empty. A static IP request remains under
+`IPAMConfig.IPv4Address`.
+
 Container filters: `id` prefix, literal `name` substring, `status`, `label=KEY`
-or `label=KEY=VALUE`, `exited=CODE`, `health`, and `ancestor` (local aliases resolve
-to an immutable image ID; no parent-image graph). Image filters: `label`,
+or `label=KEY=VALUE`, `exited=CODE`, `health`, `ancestor` (local aliases resolve
+to an immutable image ID; no parent-image graph), `publish` (active host TCP
+port or inclusive range, e.g. `8080` or `8000-8090/tcp`) and `network` (exact
+name or ID prefix, including stopped members with `-a`). Image filters: `label`,
 glob `reference`, and `dangling=true|false` for ID-only entries. `untag` keeps
 the image by ID even when the last tag is dropped. New short tag targets use
 `localhost/`; existing catalog names take precedence on lookup.
@@ -1140,6 +1187,17 @@ columns, without relative times.
 This is not the complete Go-template function language; unsupported expressions
 fail, and unknown fields fail when rendered.
 
+`index` accepts quoted map keys and zero-based array positions. Parenthesized
+lookups can be followed by more fields. A single-level `range` iterates arrays
+or map values in key order. For example:
+
+```bash
+pvisor ps -a --filter network=dev --filter publish=8080/tcp
+pvisor inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' web
+pvisor inspect -f '{{(index .NetworkSettings.Networks "test-dev").IPAddress}}' web
+pvisor inspect -f '{{(index (index .NetworkSettings.Ports "8000/tcp") 0).HostPort}}' web
+```
+
 `cp` streams through native guest file operations when running and reopens the
 merged OverlayCore under a lifecycle fence when stopped; it never starts a workload
 or requires guest `tar`. Paths without a leading guest slash are root-relative.
@@ -1152,10 +1210,18 @@ guest files are root-owned and host files use the invoking UID. Copies are neith
 snapshots nor transactions; errors may follow partial output. Each file is spooled
 privately on disk before destination writes. Trees are bounded to 100000 entries,
 depth 128, and 1024 entries per live guest directory. Symlink/special-file endpoints,
-host hard-linked destinations, archive stdin/stdout, `-a`/`-L`, ownership/xattr/time
+host hard-linked destinations, archive stdin, `-a`/`-L`, ownership/xattr/time
 preservation and staged containers are unsupported. Stopped copies cannot cross
 mount targets or guest symlink ancestors; use live file operations for supported
 mounts. Read-only live shares still enforce write rejection.
+
+For batch jobs, omit `--rm` until you have collected the report. On Unix,
+`pvisor cp job:/reports/result.json - | tar -xO` reads a single file.
+`pvisor container cp job:/reports - > reports.tar` includes the directory;
+`job:/reports/.` selects only its contents. Stdout contains uncompressed tar,
+not the raw file. The store needs temporary disk space for the archive plus
+the largest file. Source errors produce no archive bytes; check the pipeline
+status before removing the container.
 
 `run --memory`, `build --memory` and Compose `mem_limit` accept integer bytes
 or binary units such as `512m`, `512MB` and `512MiB` (case-insensitive).
@@ -1645,9 +1711,19 @@ On Unix, foreground `run -it` and `exec -it` forward the initial terminal
 size and subsequent nonzero changes, even while input is idle. Each attachment
 resizes its own guest PTY. Ctrl+C is sent as input to the guest terminal;
 the frontend restores the host terminal when it returns. `-t` without input
-only sets the initial size. Detach key sequences are not implemented.
-Without a PTY, stdout/stderr retain separate log streams
-without a merged timestamp ordering or `--since`/`--tail` filtering. Current
+only sets the initial size. For image containers, press Ctrl+P then Ctrl+Q
+to leave `run -it`, `attach` or `exec -it` without stopping the process.
+Override the sequence with `--detach-keys=ctrl-b,ctrl-d`. Pipes pass bytes unchanged.
+`pvisor attach NAME` (also `container attach`) follows new output and connects
+to the original main process, not a detached exec. Multiple writers share
+the main PTY and its size. Use `--no-stdin --sig-proxy=false` to observe
+without writing input or forwarding host signals. Use `logs` for history.
+EOF on `attach` releases its input writer; a background `run -di` can
+accept another writer. Foreground `run -i` still closes its pipe on EOF.
+Signal proxying covers INT, TERM, HUP, QUIT, USR1 and USR2.
+As with Docker CLI 29.10.2, keyboard detach returns 0 from `run` and
+1 (`read escape sequence`) from `attach` and `exec`, not a workload status.
+Without a PTY, stdout/stderr retain separate log streams. Current
 human-readable list output is a pVisor rendering; scripts should use the
 implemented quiet or explicit format options. Read the supported profile rather than assuming
 that every flag of a registered Docker command is available.
@@ -2118,24 +2194,35 @@ name DNS. User-defined networks provide live container-name DNS. A service bound
 only to guest loopback is not reachable from another container. Port publication
 is needed only for host access, not for member-to-member traffic.
 
+Use `network ls --no-trunc` for full IDs. A 64-hex selector always refers
+to an ID, never a name, even after removal. New names cannot be 64-hex IDs
+or match an existing ID prefix. If a name and a prefix select different
+networks, use a full ID; even `network rm -f` refuses ambiguous selectors.
+
 `network create` accepts `-d/--driver bridge`, `--subnet` and `--gateway`.
 Only canonical IPv4 /24 subnets in RFC1918 or `192.0.2.0/24` are supported.
 Omitting the subnet allocates a free /24 from `172.18.0.0`–`172.31.255.0`.
 Gateway defaults to the first host. Existing networks in this store cannot overlap.
 `run --ip` requires a user-defined network and a non-gateway host address in its
-subnet. Without it, an address is allocated under the catalog lock. Addresses
-remain reserved across stop/start and are released by container removal.
+subnet. Stopping a standalone container releases its address after teardown.
+`start` must reacquire an explicit `--ip` or fail without disturbing the new
+holder. Without `--ip`, `start` chooses a free address, which can change.
+Use the container name for service discovery on user-defined networks.
+An automatic restart retains the address through the owner's retry backoff.
 Network names follow container-name syntax (1–128 ASCII letters/digits and
 `_`, `.`, `-`, starting with a letter/digit). Container DNS labels are at most
 63 bytes and must be unique on a network ignoring case. Network definitions and reservations are scoped to
 `PVISOR_DOCKER_HOME`, persisted in that store and survive CLI restarts.
 
 `network ls` supports `-q/--quiet`, `--no-trunc` and alias `list`.
-`network inspect NAME...` emits Docker-style JSON including IPAM and attached
-container addresses. This is a supported CLI subset, not Docker Engine API
-compatibility. `network rm NAME...` (alias `remove`) refuses built-ins and any
-container attachments, including stopped containers. Its `-f/--force` only
-ignores missing networks and never disconnects containers.
+`network inspect NAME...` emits Docker-style JSON including IPAM and active
+endpoints. `network rm NAME...` (alias `remove`) refuses built-ins, live
+endpoints, pending starts and project networks with retained members.
+`-f/--force` only ignores missing networks and never disconnects containers.
+Removing a network with stopped standalone containers leaves their original
+network ID in `inspect`. Recreating the same name does not reconnect them:
+recreate those containers to select the new network. Use `ps -a --filter
+network=ID` to find references to a specific network, even after removal.
 
 Each logical bridge uses direct Unix sockets with independent peer send budgets;
 no host bridge or packet broker is created. The catalog lock is used only for

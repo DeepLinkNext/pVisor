@@ -25,11 +25,14 @@ assert os.tcgetpgrp(0) == os.getpgrp()
 signal.signal(signal.SIGWINCH, size)
 signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
 size()
+lines = 0
 for line in sys.stdin:
     if line == 'quit\\n':
         sys.exit(37)
+    lines += 1
     print('GOT=' + line.strip(), flush=True)
     size()
+    print(f'LINES={lines}', flush=True)
 """
 
 
@@ -109,8 +112,49 @@ def check(cli, image):
         with attached([*run, image, *program], (24, 80)) as (_, _, finish):
             finish(b"\x03", 130)
         check_shell([*run, *shell, image, *bash])
+        with attached([*run, image, *program], (24, 80)) as (fd, expect, finish):
+            os.write(fd, b"first\r")
+            expect(b"LINES=1\r\n")
+            os.write(fd, b"\x10")
+            time.sleep(0.1)
+            finish(b"\x11", 0)
+        reconnect = [cli, "container", "attach", "--detach-keys=ctrl-b,ctrl-d", name]
+        with attached(reconnect, (31, 90)) as (fd, expect, finish):
+            os.write(fd, b"second\r")
+            expect(b"LINES=2\r\n")
+            finish(b"\x02\x04", 1)
+        with attached([cli, "attach", name], (32, 92)) as (fd, expect, finish):
+            os.write(fd, b"third\r")
+            expect(b"LINES=3\r\n")
+            finish(b"quit\r", 37)
+        check_background_input(cli, image, name)
     finally:
         subprocess.run([cli, "rm", "-f", name], capture_output=True, timeout=15)
+
+
+def check_background_input(cli, image, name):
+    subprocess.run(
+        [cli, "run", "-di", "--name", name, "--network", "none", image, "cat"],
+        check=True, timeout=15, capture_output=True,
+    )
+    for marker in [b"first\x10\x11\n", b"second\n"]:
+        with subprocess.Popen(
+            [cli, "attach", name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as client:
+            try:
+                client.stdin.write(marker)
+                client.stdin.close()
+                assert select.select([client.stdout], [], [], 10)[0]
+                assert client.stdout.readline() == marker
+                try:
+                    client.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise AssertionError("attach stopped following after pipe EOF")
+            finally:
+                client.kill()
+                client.wait(timeout=5)
 
 
 def check_shell(command):

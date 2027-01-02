@@ -40,15 +40,25 @@ pvisor --version
 pvisor --help
 ```
 
-pip 安装的是发行版，不是当前仓库的源码。如果帮助中列出了 `doctor`，运行
-`pvisor doctor --json`，检查 `vm.can_create_vm` 和 `vm.firmware`。
-这一步只检查前置条件。要验证客户机能否启动，请运行 Alpine：
+pip 安装的是发行版，不是当前仓库的源码。新开终端后需再次运行
+`source ~/.venvs/pvisor/bin/activate`，用 `command -v pvisor` 确认当前使用的安装路径。
+
+如果帮助中列出了 `doctor`，先运行 `pvisor doctor`。如果 `pvisor doctor --help` 列出了
+`--check-vm`，可用 `pvisor doctor --check-vm` 让脚本在无法创建空 VM 或找不到固件时停止。
+旧版请检查 `pvisor doctor --json` 中的 `vm.can_create_vm` 和 `vm.firmware`。
+[解决前置条件问题](docs/src/zh/start/installation.md#docker-prerequisites)后，用 Alpine 验证客户机能否启动：
 
 ```bash
 pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 你应该能看到 `hello`。`--network none` 只关闭客户机的网络，首次运行时宿主仍要下载 Alpine。命令退出后，`--rm` 删除容器，保留镜像缓存。
+
+### 从 Docker 迁移
+
+熟悉的 `run`、`ps -a`、`exec`、`logs`、`stop` 和 `rm` 仍然可用。
+pVisor 管理自己的容器和镜像，不连接 Docker 守护进程。替换脚本中的 `docker` 前，先用
+`pvisor run --help` 核对支持的参数。
 
 ### 试用当前源码版
 

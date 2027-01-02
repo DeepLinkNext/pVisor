@@ -11,6 +11,10 @@ pub struct ContainerProfile<Backing = CachedImage> {
     pub(super) name: String,
     pub(super) image: Image<Backing>,
     pub(super) config: Create,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) network_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) published_ports: Vec<Port>,
     pub(super) argv: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
     pub(super) cwd: PathBuf,
@@ -62,6 +66,7 @@ impl<B> Session<ContainerProfile<B>> {
         let profile = self.transition_container(change)?;
         match change {
             Start | ReplaceAbandoned | Retry => {
+                profile.published_ports.clear();
                 if matches!(change, Retry) {
                     profile.restart_count = profile.restart_count.saturating_add(1);
                 } else {
@@ -77,7 +82,10 @@ impl<B> Session<ContainerProfile<B>> {
     }
 
     pub(super) fn into_instance(self) -> anyhow::Result<Instance<B>> {
-        let (lifecycle, generation, owner_epoch, profile) = self.into_container_parts();
+        let (lifecycle, generation, owner_epoch, mut profile) = self.into_container_parts();
+        let requested_ports = (lifecycle.state == SessionState::Running
+            && !profile.published_ports.is_empty())
+        .then(|| std::mem::replace(&mut profile.config.ports, profile.published_ports));
         let state = match lifecycle.state {
             SessionState::Created => "created",
             SessionState::Starting => "starting",
@@ -95,6 +103,8 @@ impl<B> Session<ContainerProfile<B>> {
             name: profile.name,
             image: profile.image,
             config: profile.config,
+            network_id: profile.network_id,
+            requested_ports,
             argv: profile.argv,
             env: profile.env,
             cwd: profile.cwd,
@@ -256,6 +266,8 @@ impl Store {
             name: instance.name.clone(),
             image: instance.image.clone(),
             config: instance.config.clone(),
+            network_id: instance.network_id.clone(),
+            published_ports: Vec::new(),
             argv: instance.argv.clone(),
             env: instance.env.clone(),
             cwd: instance.cwd.clone(),
@@ -314,6 +326,10 @@ impl ContainerSession {
                 (change, deadline)
             }
         };
+        if !matches!(change, Transition::Retry) {
+            let id = self.session_id().to_owned();
+            store.acquire_network(&id, self.container_profile_mut()?)?;
+        }
         let profile = self.container_profile_mut()?;
         if profile.started_ms != 0 {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -4,13 +4,14 @@ use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 #[test]
 fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
     let temp = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
     let invoke = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .args(args)
             .current_dir(temp.path())
             .env("PATH", "")
             .env("HOME", temp.path())
-            .env("TMPDIR", temp.path())
+            .env("TMPDIR", scratch.path())
             .env("PVISOR_RUN_HOME", temp.path().join("runs"))
             .env("PVISOR_DOCKER_HOME", temp.path().join("docker"))
             .env("PVISOR_IMAGE_STORE", temp.path().join("images"))
@@ -42,6 +43,17 @@ fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
     assert_eq!(report["vm"]["boot_verified"], false);
     assert!(report["vm"]["can_create_vm"].is_boolean());
     assert!(report["vm"]["firmware"].is_string());
+    let strict = invoke(&["doctor", "--check-vm", "--json"]);
+    assert!(strict.stderr.is_empty(), "{strict:?}");
+    let checked: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+    let vm = &checked["vm"];
+    let passed = vm["can_create_vm"] == true
+        && matches!(
+            vm["firmware"].as_str(),
+            Some("embedded" | "bundled_unloaded")
+        );
+    assert_eq!(strict.status.code(), Some(i32::from(!passed)));
+    assert_eq!(vm["boot_verified"], false);
     for name in [
         "owner_executable",
         "sandbox_scratch",
@@ -95,17 +107,19 @@ fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
         assert!(text.contains(label), "{text}");
     }
     assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+    assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn doctor_refuses_when_all_scratch_locations_are_projected() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .args(["doctor", "--json"])
         .current_dir(dir.path())
         .env_clear()
-        .env("HOME", "/tmp")
+        .env("HOME", dir.path())
+        .env("XDG_STATE_HOME", "/tmp")
         .env("TMPDIR", dir.path())
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()
@@ -921,7 +935,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "container",
-            "branch cp exec exists export help inspect kill logs ls offload restart resume rm run start stop wait",
+            "attach branch cp exec exists export help inspect kill logs ls offload port restart resume rm run start stop wait",
         ),
         (
             "image",
@@ -983,6 +997,11 @@ fn kernel_help_discovers_commands() {
     assert!(output.stderr.is_empty());
     assert!(!help.contains("--vm-"), "{help}");
     assert!(help.starts_with("Usage:  pvisor [OPTIONS] COMMAND\n"));
+    assert!(
+        help.find("pvisor doctor --check-vm").unwrap() < help.find("Common Commands:").unwrap()
+    );
+    assert!(help.contains("pvisor run --rm --network none alpine:3.20 echo hello"));
+    assert!(help.contains("pvisor onboard --demo"));
     assert!(help.contains("-v, --version") && help.contains("--capabilities"));
     assert_eq!(
         command_names(&help, "Common Commands").join(" "),
@@ -994,7 +1013,7 @@ fn kernel_help_discovers_commands() {
     );
     assert_eq!(
         command_names(&help, "Commands").join(" "),
-        "cp export help inspect kill logs push restart rm rmi start stop tag untag wait"
+        "attach cp export help inspect kill logs port push restart rm rmi start stop tag untag wait"
     );
     assert_eq!(command_names(&help, "Coding agents"), ["onboard"]);
     assert_eq!(

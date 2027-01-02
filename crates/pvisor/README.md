@@ -1388,6 +1388,15 @@ Within `src/docker/`, `containers.rs` owns discovery and staged observations,
 `metadata.rs` projects selected records, `lifecycle.rs` coordinates control and
 completion, and `logs.rs` reads live and retained streams. CLI rendering does
 not resolve a selected name again to fetch health from a later generation.
+`Store::output` starts at the current stream ends. `Output::follow_until`
+can release a live viewer without stopping the selected generation.
+`Store::logs_with_options` uses the owner’s `log-index-v1` for image logs.
+The owner drains both VM pipes before publishing completion offsets. The
+index references the append-only raw streams by byte range, execution UUID
+and UTC capture time. Replay follows observation order, not guest syscall
+order. Tail selection scans the index backwards before applying the time
+window. Missing indexes for recorded image output are errors, not a request
+to reconstruct stream order. Staged captures remain independent and bounded.
 
 `inspect_container` and `wait_each` cover both profiles. `instances` and
 `resolve` remain image-specific. Staged liveness comes from the owner, completion
@@ -1522,7 +1531,9 @@ and discards its inherited bytes without filling them. Unrelated deltas stay
 sparse. Native rootfs export still requires a complete upper.
 Host traversal uses pinned parent descriptors and no-follow opens; stopped
 mount-target traversal, staged containers, symlink/special-file endpoints,
-archive streams and ownership/xattr/time preservation are explicitly unsupported.
+archive input and ownership/xattr/time preservation are explicitly unsupported.
+`Store::copy_archive` uses the same traversal and file reads to spool a relative
+tar privately before writing to the caller, outside the stopped-container fence.
 Each file is privately disk-spooled before destination mutation; partial tree
 effects can remain on error. See the CLI README for bounds and supported syntax.
 
@@ -2155,19 +2166,23 @@ queue lock lets one waiter check all four slots every 10 ms under contention.
 It releases the queue lock before deletion. A failed deletion can be retried
 with `pvisor rm --retired ID` after the original remover exits.
 
-Published TCP relays cancel the guest tunnel on client reset or failed input
-writes, releasing the bounded connection slot without waiting for the guest
-application to time out. Orderly client write-half close still forwards EOF and
-allows the complete guest response. Completion cancels blocked companion pumps
-before joining them; cloned descriptors must not retain finished tunnels.
+The owner transfers bound IPv4 TCP listeners directly to OverlayNet. A
+publication reaches the guest NIC through virtio-net, never the guest control
+socket or loopback. The client source inside the VM is the virtual gateway.
+Client reset cancels the flow; orderly write-half close permits a response.
+Session configuration retains the requested port (zero for automatic allocation).
+Only the running view substitutes this Execution's actual published endpoints.
+`Instance::published_ports()` is the snapshot's active-only view for `ps`,
+`port` and `NetworkSettings.Ports`. `HostConfig.PortBindings` retains the
+requested bindings, including dynamic allocation. Inactive endpoints retain
+their network identity and static IP request, not an active address lease.
 Publication bind failures identify the host address/port and guest port while
 retaining the underlying I/O error. Address conflicts use the stable diagnostic
 `address already in use`, independently of platform/toolchain error wording.
-Published listener workers are cancelled and joined before completion and owner
+The network worker is cancelled and joined before completion and owner
 lease release, so a successful stop cannot leave the old listener bound while
 the owner finishes its remaining teardown.
-Readiness polling wakes immediately for new connections while retaining a
-bounded cancellation check. Listener failures terminate the generation with a
+Listener failures terminate the generation with a
 diagnostic instead of silently leaving a live VM with an unavailable endpoint.
 
 The host translates Docker defaults into generic guest process/mount options,
@@ -2925,10 +2940,18 @@ under that store. `Create.network_name` selects a definition and
 `bridge` by default; omitted SDK selectors and build RUN retain their isolated
 link for compatibility. None networking has no NIC. A user-defined network is
 created explicitly, and its name/ID resolves to a private runtime group keyed by
-the network ID. Config names may contain dots and up to 128 bytes; they never
+the network ID. Full 64-hex IDs never fall back to names. Short selectors
+must match just one network across names and ID prefixes, including for
+forced removal. Config names may contain dots and up to 128 bytes; they never
 become filesystem path components. Subnets are RFC1918 or 192.0.2.0/24, /24 only.
-Catalog serialization reserves unique addresses across concurrent creations and
-stops until container removal; network removal refuses any remaining attachments.
+Standalone creation records a provisional address. Under the catalog lock,
+owner admission checks the original network identity, chooses a free address
+or validates the explicit request, and publishes it with `Starting`. Automatic
+retries keep the same owner lease, including the gap before backoff. After
+teardown the recorded address no longer blocks another start or network removal.
+`network_instances` includes inactive references; CLI `network inspect` lists
+only active endpoints. A new network with the same name cannot adopt a stale
+reference. Project networks retain their separate membership protections.
 User-defined networks publish live container names in DNS with zero TTL; missing
 bare member names return NXDOMAIN and never become host egress grants. Default
 bridge permits IP connectivity without member-name DNS. Different stores have

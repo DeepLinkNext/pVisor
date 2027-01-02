@@ -320,6 +320,13 @@ the attached PTY master, never a caller-selected PID. Zero dimensions and
 non-terminal destinations fail the stream. Tracked native execs also support
 out-of-band resizing through the PID-fenced registry.
 
+On vsock, main PTY writers borrow separate descriptors. Disconnecting one
+does not close the terminal. `AttachInput` also borrows a pipe writer;
+ordinary `Input` takes ownership of a pipe so foreground EOF closes it.
+An untracked PTY exec accepts `StdinFrame::Detach` and acknowledges with
+`Ready` before draining further output without a client. A lost exec
+connection without EOF or explicit detachment still cancels the exec.
+
 With `control_ready`, PID 1 also connects to the host notification port 1026
 after it launches the main process and starts the command adapter. The host
 must bind the private socket before boot. The connection carries no commands

@@ -81,9 +81,9 @@ Plain Host tasks write directly to the host.";
 
 #[cfg(target_os = "linux")]
 const ROOT_EXAMPLES: &str = "Examples:
-  pvisor run --rm alpine:3.20 echo hello
-  pvisor doctor
-  pvisor onboard
+  pvisor doctor --check-vm
+  pvisor run --rm --network none alpine:3.20 echo hello
+  pvisor onboard --demo
   pvisor run --network none --name edit @host sh -c 'echo hello > hello.txt'
   pvisor review edit --diff
   pvisor apply edit --path hello.txt --dry-run
@@ -95,9 +95,9 @@ Run 'pvisor COMMAND --help' for more information on a command.";
 
 #[cfg(not(target_os = "linux"))]
 const ROOT_EXAMPLES: &str = "Examples:
-  pvisor run --rm alpine:3.20 echo hello
-  pvisor doctor
-  pvisor onboard
+  pvisor doctor --check-vm
+  pvisor run --rm --network none alpine:3.20 echo hello
+  pvisor onboard --demo
   pvisor run -it --rm alpine:3.20 sh
 
 Run 'pvisor COMMAND --help' for more information on a command.";
@@ -165,7 +165,9 @@ fn root_command_groups(command: &clap::Command) -> String {
         "Use run IMAGE to start a container in a VM."
     };
     format!(
-        "{groups}\n\n{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, run --config FILE runs on the host and writes directly to the workspace."
+        "First run: pvisor doctor --check-vm (no image download or guest boot)\n\
+         From Docker: no Docker daemon required. Check supported flags with pvisor COMMAND --help.\n\n\
+         {groups}\n\n{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, run --config FILE runs on the host and writes directly to the workspace."
     )
 }
 
@@ -497,7 +499,10 @@ fn dispatch(command: Command, startup_entry: Option<std::time::Instant>) -> anyh
     }
     let request = match command {
         Command::Onboard { demo } => return crate::doctor::onboard(demo),
-        Command::Doctor(args) => return crate::doctor::print(args),
+        Command::Doctor(args) => {
+            finish(crate::doctor::print(args)?);
+            return Ok(());
+        }
         Command::Daemon(args) => return crate::daemon::dispatch(*args),
         Command::Task(task) => SessionCommand::Run(task),
         Command::Container(command) => {

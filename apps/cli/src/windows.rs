@@ -249,7 +249,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
 
 fn dispatch(command: Command) -> anyhow::Result<i32> {
     if let Command::Doctor(args) = command {
-        return crate::doctor::print(args).map(|()| 0);
+        return crate::doctor::print(args);
     }
     if let Command::Run(args) = &command {
         anyhow::ensure!(

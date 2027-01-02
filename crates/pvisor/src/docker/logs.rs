@@ -2,6 +2,11 @@
 //! Executions own independent, bounded captures and a completion receipt.
 use super::*;
 use crate::runtime::completion::Completion as Receipt;
+use chrono::{DateTime, Utc};
+use std::os::unix::fs::FileExt as _;
+
+mod journal;
+pub(super) use journal::{Capture, finish_capture};
 
 /// Read options for a Compose service's append-only log streams.
 #[derive(Clone, Copy, Default)]
@@ -10,8 +15,7 @@ pub struct LogOptions {
     pub follow: bool,
     /// Select initial stream offsets before following new bytes.
     pub start: LogStart,
-    /// Prefix lines with the UTC time their first bytes were observed by the
-    /// host owner. Unindexed historical bytes are marked `[unknown]`.
+    /// Prefix lines with their first host observation time, or `[unknown]`.
     pub timestamps: bool,
 }
 
@@ -23,116 +27,97 @@ pub enum LogStart {
     All,
     /// Last N lines in each stream at admission.
     Tail(usize),
-    /// Start at the latest indexed launch. Containers without a known
-    /// launch boundary retain their full history.
+    /// Start at the latest indexed launch, or the beginning without an index.
     Current,
 }
 
-// Preserve the raw descriptors used by the VM, attached starts and receipts.
-// Each index record covers one observed batch: stdout end, stderr end, host ms.
-const RECORD: u64 = 24;
-const INDEX: &str = "compose-log-times";
-
-pub(super) struct Clock {
-    index: File,
-    out: File,
-    err: File,
-    last: (u64, u64),
+/// Selection for Docker-style container log replay. Defaults to all retained output.
+#[derive(Clone, Debug, Default)]
+pub struct ContainerLogOptions {
+    /// Continue through owner teardown or the `until` deadline.
+    pub follow: bool,
+    /// Maximum initial lines across both streams; zero skips retained output.
+    pub tail: Option<u64>,
+    /// Prefix each line with its UTC capture time.
+    pub timestamps: bool,
+    /// Include an empty Docker details field; no log driver attributes are configured.
+    pub details: bool,
+    /// Include lines captured at or after this instant.
+    pub since: Option<DateTime<Utc>>,
+    /// Include lines captured at or before this instant.
+    pub until: Option<DateTime<Utc>>,
+    /// Select only the execution current when the container is resolved.
+    pub latest_run: bool,
 }
 
-impl Clock {
-    pub(super) fn open(directory: &Path, out: &File, err: &File) -> io::Result<Self> {
-        let index = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(directory.join(INDEX))?;
-        let metadata = index.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Compose time index",
-            ));
-        }
-        let len = metadata.len();
-        if !len.is_multiple_of(RECORD) {
-            index.set_len(len - len % RECORD)?;
-        }
-        let mut clock = Self {
-            index,
-            out: out.try_clone()?,
-            err: err.try_clone()?,
-            last: (0, 0),
-        };
-        clock.record(0)?;
-        Ok(clock)
-    }
-
-    pub(super) fn observe(&mut self) -> io::Result<()> {
-        self.record(crate::unix_now_ms())
-    }
-
-    fn record(&mut self, ms: u64) -> io::Result<()> {
-        let ends = (self.out.metadata()?.len(), self.err.metadata()?.len());
-        if ends != self.last {
-            let mut bytes = [0; RECORD as usize];
-            bytes[..8].copy_from_slice(&ends.0.to_le_bytes());
-            bytes[8..16].copy_from_slice(&ends.1.to_le_bytes());
-            bytes[16..].copy_from_slice(&ms.to_le_bytes());
-            self.index.write_all(&bytes)?;
-            self.last = ends;
-        }
-        Ok(())
+impl ContainerLogOptions {
+    fn timed(&self) -> bool {
+        self.timestamps || self.since.is_some() || self.until.is_some()
     }
 }
 
-fn read_record(file: &mut File) -> io::Result<(u64, u64, u64)> {
-    let mut bytes = [0; RECORD as usize];
-    file.read_exact(&mut bytes)?;
-    let word = |start| u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
-    Ok((word(0), word(8), word(16)))
+struct Streams<T = File> {
+    out: T,
+    err: T,
 }
 
-fn seek_current(index: &mut File, streams: &mut Streams) -> io::Result<()> {
-    // A zero timestamp separates previous output from a new launch.
-    for i in (0..index.metadata()?.len() / RECORD).rev() {
-        index.seek(SeekFrom::Start(i * RECORD))?;
-        let (out, err, ms) = read_record(index)?;
-        if ms == 0 {
-            streams.out.seek(SeekFrom::Start(out))?;
-            streams.err.seek(SeekFrom::Start(err))?;
-            return Ok(());
-        }
-    }
-    index.rewind()
-}
-
-fn seek_tail(file: &mut File, lines: usize) -> io::Result<()> {
+// Count logical lines backwards, including an unterminated final line. Keep
+// the cursor at the snapshot boundary for tail=0 so follow sees later appends.
+fn seek_tail(file: &mut (impl Read + Seek), remaining: &mut u64) -> io::Result<()> {
     let end = file.seek(SeekFrom::End(0))?;
-    if lines == 0 {
+    if *remaining == 0 || end == 0 {
         return Ok(());
     }
+    let mut buffer = [0; 16 * 1024];
     let mut pos = end;
-    let mut remaining = lines;
-    let mut buf = [0; 8192];
-    while pos != 0 {
-        let len = pos.min(buf.len() as u64) as usize;
+    while pos > 0 {
+        let len = pos.min(buffer.len() as u64) as usize;
         pos -= len as u64;
         file.seek(SeekFrom::Start(pos))?;
-        file.read_exact(&mut buf[..len])?;
-        for i in (0..len).rev() {
-            let after = pos + i as u64 + 1;
-            if buf[i] == b'\n' && after != end {
-                remaining -= 1;
-                if remaining == 0 {
-                    file.seek(SeekFrom::Start(after))?;
+        file.read_exact(&mut buffer[..len])?;
+        for (i, &byte) in buffer[..len].iter().enumerate().rev() {
+            let next = pos + i as u64 + 1;
+            if byte == b'\n' && next != end {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    file.seek(SeekFrom::Start(next))?;
                     return Ok(());
                 }
             }
         }
     }
+    *remaining -= 1;
     file.rewind()
+}
+
+impl<T: Read + Seek> Streams<T> {
+    fn tail(&mut self, lines: Option<u64>) -> io::Result<()> {
+        if let Some(mut remaining) = lines {
+            // Reverse of drain order: the files have no shared event sequence.
+            seek_tail(&mut self.err, &mut remaining)?;
+            seek_tail(&mut self.out, &mut remaining)?;
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, stdout: &mut impl Write, stderr: &mut impl Write) -> io::Result<()> {
+        io::copy(&mut self.out, stdout)?;
+        io::copy(&mut self.err, stderr)?;
+        stdout.flush()?;
+        stderr.flush()
+    }
+}
+
+fn seek_current(index: &File, streams: &mut Streams) -> anyhow::Result<u64> {
+    for i in (0..index.metadata()?.len() / journal::SIZE).rev() {
+        let frame = journal::Frame::read(index, i * journal::SIZE)?;
+        if frame.len == 0 {
+            streams.out.seek(SeekFrom::Start(frame.ends[0]))?;
+            streams.err.seek(SeekFrom::Start(frame.ends[1]))?;
+            return Ok((i + 1) * journal::SIZE);
+        }
+    }
+    Ok(0)
 }
 
 struct Stamped<W> {
@@ -184,20 +169,6 @@ impl<W: Write> Write for Stamped<W> {
     }
 }
 
-struct Streams {
-    out: File,
-    err: File,
-}
-
-impl Streams {
-    fn drain(&mut self, stdout: &mut impl Write, stderr: &mut impl Write) -> io::Result<()> {
-        io::copy(&mut self.out, stdout)?;
-        io::copy(&mut self.err, stderr)?;
-        stdout.flush()?;
-        stderr.flush()
-    }
-}
-
 impl Store {
     /// Stream the selected Compose member, optionally tailing and timestamping
     /// each raw stream. Follows automatic retries, not a new owner epoch.
@@ -220,19 +191,20 @@ impl Store {
         );
         let directory = self.directory(&member.id);
         let mut streams = Streams::image(&directory)?;
-        let mut index = if options.timestamps || matches!(options.start, LogStart::Current) {
-            open_recording(&directory.join(INDEX))?
+        let index = if options.timestamps || matches!(options.start, LogStart::Current) {
+            open_recording(&directory.join(journal::INDEX))?
         } else {
             None
         };
+        let mut pos = 0;
         match options.start {
             LogStart::Tail(lines) => {
-                seek_tail(&mut streams.out, lines)?;
-                seek_tail(&mut streams.err, lines)?;
+                seek_tail(&mut streams.out, &mut (lines as u64))?;
+                seek_tail(&mut streams.err, &mut (lines as u64))?;
             }
             LogStart::Current => {
-                if let Some(index) = &mut index {
-                    seek_current(index, &mut streams)?;
+                if let Some(index) = &index {
+                    pos = seek_current(index, &mut streams)?;
                 }
             }
             LogStart::All => {}
@@ -251,15 +223,17 @@ impl Store {
             let out_end = streams.out.metadata()?.len();
             let err_end = streams.err.metadata()?.len();
             if options.timestamps {
-                if let Some(index) = &mut index {
-                    let limit = index.metadata()?.len() / RECORD * RECORD;
-                    while index.stream_position()? < limit {
+                if let Some(index) = &index {
+                    let limit = index.metadata()?.len();
+                    while pos + journal::SIZE <= limit {
                         if cancelled() {
                             return Ok(());
                         }
-                        let (out_limit, err_limit, ms) = read_record(index)?;
-                        out.drain(&mut streams.out, out_limit, ms)?;
-                        err.drain(&mut streams.err, err_limit, ms)?;
+                        let frame = journal::Frame::read(index, pos)?;
+                        pos += journal::SIZE;
+                        let ms = u64::try_from(frame.nanos / 1_000_000)?;
+                        out.drain(&mut streams.out, frame.ends[0], ms)?;
+                        err.drain(&mut streams.err, frame.ends[1], ms)?;
                     }
                 }
                 if !active || index.is_none() {
@@ -320,20 +294,75 @@ impl Store {
         stderr: &mut impl Write,
         cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<i32> {
+        self.read_logs(
+            selector,
+            &ContainerLogOptions {
+                follow,
+                ..Default::default()
+            },
+            stdout,
+            stderr,
+            cancelled,
+        )
+    }
+
+    /// Replay log lines in owner capture order, keeping each output channel.
+    /// Time selection filters the requested tail. Image output requires its
+    /// capture index. Staged recordings do not support time queries.
+    /// Returns the observed exit code as in [`Self::logs`]. A follow deadline
+    /// returns zero without stopping the container. I/O errors can follow output.
+    pub fn logs_with_options(
+        &self,
+        selector: &str,
+        options: &ContainerLogOptions,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> anyhow::Result<i32> {
+        self.read_logs(selector, options, stdout, stderr, &|| false)
+    }
+
+    fn read_logs(
+        &self,
+        selector: &str,
+        options: &ContainerLogOptions,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<i32> {
+        let follow = options.follow;
         let instance = match self.resolve_container(selector)? {
             Container::Image(instance) => instance,
-            Container::Staged(staged) => return staged.logs(follow, stdout, stderr, cancelled),
+            Container::Staged(staged) => {
+                ensure!(
+                    !options.timed() && !options.details,
+                    "staged logs have no recorded timestamps or details"
+                );
+                return staged.logs(follow, options.tail, stdout, stderr, cancelled);
+            }
         };
         let directory = self.directory(&instance.id);
+        if instance.state == "created" && !directory.join(journal::INDEX).try_exists()? {
+            return Ok(0);
+        }
+        let mut journal = journal::Replay::open(&directory, options, &instance.generation)?;
         let mut streams = Streams::image(&directory)?;
         loop {
             if cancelled() {
                 return Ok(0);
             }
-            streams.drain(stdout, stderr)?;
             let active = directory.exists() && self.active(&instance)?;
-            if !follow || !active {
-                streams.drain(stdout, stderr)?;
+            let replaced = options.latest_run && active && !self.generation_active(&instance)?;
+            let expired = options.until.is_some_and(|end| Utc::now() >= end);
+            journal.drain(&mut streams, stdout, stderr, !active)?;
+            if !follow || !active || expired || replaced {
+                if expired {
+                    return Ok(0);
+                }
+                if options.latest_run {
+                    return Ok(self
+                        .completion(&instance)?
+                        .map_or(0, |receipt| receipt.code));
+                }
                 return Ok(self
                     .observe_instance_by_id(&instance.id)
                     .ok()
@@ -354,6 +383,7 @@ impl Streams {
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .mode(0o600)
                 .open(directory.join(name))
         };
@@ -402,6 +432,7 @@ impl StagedContainer {
     pub(super) fn logs(
         &self,
         follow: bool,
+        mut lines: Option<u64>,
         stdout: &mut impl Write,
         stderr: &mut impl Write,
         cancelled: &dyn Fn() -> bool,
@@ -416,6 +447,12 @@ impl StagedContainer {
             let active = crate::is_live(&stage)?;
             if streams.is_none() {
                 streams = Streams::staged(&stage, active && follow)?;
+                if let Some(streams) = &mut streams {
+                    streams.tail(lines)?;
+                } else if active && follow {
+                    // A recording created after subscription is all new output.
+                    lines = None;
+                }
             }
             if let Some(streams) = &mut streams {
                 streams.drain(stdout, stderr)?;
@@ -435,8 +472,16 @@ impl StagedContainer {
                         output.stdout.is_some() || output.stderr.is_some(),
                         "no captured output for this Execution"
                     );
-                    stdout.write_all(output.stdout.as_deref().unwrap_or_default().as_bytes())?;
-                    stderr.write_all(output.stderr.as_deref().unwrap_or_default().as_bytes())?;
+                    let mut captured = Streams {
+                        out: io::Cursor::new(
+                            output.stdout.as_deref().unwrap_or_default().as_bytes(),
+                        ),
+                        err: io::Cursor::new(
+                            output.stderr.as_deref().unwrap_or_default().as_bytes(),
+                        ),
+                    };
+                    captured.tail(lines)?;
+                    captured.drain(stdout, stderr)?;
                 }
                 if output.stdout_truncated || output.stderr_truncated {
                     writeln!(
@@ -471,7 +516,7 @@ mod tests {
     fn compose_logs_tail(#[case] bytes: &[u8], #[case] lines: usize, #[case] expected: &[u8]) {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(bytes).unwrap();
-        seek_tail(&mut file, lines).unwrap();
+        seek_tail(&mut file, &mut (lines as u64)).unwrap();
         let mut read = vec![];
         file.read_to_end(&mut read).unwrap();
         assert_eq!(read, expected);
@@ -482,15 +527,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut streams = Streams::image(dir.path()).unwrap();
         for line in ["first", "second", "current"] {
-            let mut clock = Clock::open(dir.path(), &streams.out, &streams.err).unwrap();
-            writeln!(streams.out, "{line}").unwrap();
-            writeln!(streams.err, "error:{line}").unwrap();
-            clock.observe().unwrap();
+            let mut capture = Capture::open(dir.path(), &uuid()).unwrap();
+            capture
+                .append(0, format!("{line}\n").as_bytes(), 1_000_000)
+                .unwrap();
+            capture
+                .append(1, format!("error:{line}\n").as_bytes(), 1_000_000)
+                .unwrap();
         }
-        streams.out.rewind().unwrap();
-        streams.err.rewind().unwrap();
-        let mut index = File::open(dir.path().join(INDEX)).unwrap();
-        seek_current(&mut index, &mut streams).unwrap();
+        let index = File::open(dir.path().join(journal::INDEX)).unwrap();
+        seek_current(&index, &mut streams).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         streams.drain(&mut out, &mut err).unwrap();
         assert_eq!(out, b"current\n");
@@ -509,5 +555,48 @@ mod tests {
             stamped.output,
             b"1970-01-01T00:00:01.000Z partial\n1970-01-01T00:00:02.000Z next\n"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::empty(b"", 1, b"")]
+    #[case::last(b"one\ntwo\n", 1, b"two\n")]
+    #[case::partial(b"one\ntwo", 1, b"two")]
+    #[case::blank(b"x\n\n", 1, b"\n")]
+    #[case::binary(b"a\n\xff\0\r\n", 1, b"\xff\0\r\n")]
+    #[case::all(b"a\nb", u64::MAX, b"a\nb")]
+    #[case::zero(b"one\ntwo", 0, b"")]
+    fn tail_boundaries(#[case] bytes: &[u8], #[case] lines: u64, #[case] expected: &[u8]) {
+        let mut input = io::Cursor::new(bytes);
+        let mut remaining = lines;
+        seek_tail(&mut input, &mut remaining).unwrap();
+        assert_eq!(&bytes[input.position() as usize..], expected);
+    }
+
+    #[test]
+    fn tail_crosses_blocks_and_preserves_append_positions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stdout.log");
+        let long = vec![b'x'; 65536];
+        fs::write(&path, [b"omit\n".as_slice(), &long].concat()).unwrap();
+        fs::write(directory.path().join("stderr.log"), b"failure\n").unwrap();
+        let mut streams = Streams::image(directory.path()).unwrap();
+        streams.tail(Some(2)).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        streams.drain(&mut out, &mut err).unwrap();
+        assert_eq!(out, long);
+        assert_eq!(err, b"failure\n");
+
+        let mut streams = Streams::image(directory.path()).unwrap();
+        streams.tail(Some(0)).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"new\n")
+            .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        streams.drain(&mut out, &mut err).unwrap();
+        assert_eq!(out, b"new\n");
+        assert!(err.is_empty());
     }
 }
