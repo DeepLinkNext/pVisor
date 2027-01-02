@@ -46,6 +46,7 @@ mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
 mod logs;
+pub use logs::{LogOptions, LogStart};
 mod metadata;
 mod session;
 pub use session::ContainerProfile;
@@ -279,6 +280,14 @@ pub struct Mount {
     /// Named or anonymous managed volume; bind mounts use `None`. The unbound
     /// `anonymous:` request receives a unique name before publication.
     pub volume: Option<String>,
+}
+
+impl Mount {
+    fn is_file_bind(&self, config: &Create) -> bool {
+        self.volume.is_none()
+            && !self.staged
+            && (compose::secrets::requires_file(config, self) || self.source.is_file())
+    }
 }
 
 /// A published IPv4 TCP endpoint. Port zero requests an ephemeral host port.
@@ -1437,13 +1446,12 @@ impl Store {
             new_volumes.allocate(self, mount)?;
         }
         for mount in &config.mounts {
+            let file_bind = mount.is_file_bind(&config);
             ensure!(
-                mount.source.is_absolute()
-                    && (mount.source.is_dir()
-                        || mount.volume.is_none() && !mount.staged && mount.source.is_file()),
+                mount.source.is_absolute() && (mount.source.is_dir() || file_bind),
                 "mount source must be an existing absolute directory or ordinary file"
             );
-            if mount.source.is_file() {
+            if file_bind {
                 // Probe the same pinning operation used at VM launch before
                 // publishing a candidate or stopping an old Compose service.
                 let _pin = file_bind::Share::new(&self.root, &mount.source)?;
@@ -2958,6 +2966,13 @@ fn run_owner_generation(
             .mode(0o600)
             .open(directory.join("stderr.log"))?;
         let stderr_offset = stderr.metadata()?.len();
+        let mut log_clock = if instance.compose.is_some() {
+            logs::Clock::open(&directory, &stdout, &stderr)
+                .inspect_err(|e| eprintln!("Compose log timestamps unavailable: {e}"))
+                .ok()
+        } else {
+            None
+        };
         let mut command = Command::new(std::env::current_exe()?);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let ram = live_fork::inherited_ram(&directory)?;
@@ -2998,7 +3013,14 @@ fn run_owner_generation(
         let mut health = None;
         loop {
             publications.check()?;
-            if let Some(status) = child.try_wait()? {
+            let status = child.try_wait()?;
+            if let Some(clock) = &mut log_clock
+                && let Err(error) = clock.observe()
+            {
+                eprintln!("Compose log timestamps unavailable: {error}");
+                log_clock = None;
+            }
+            if let Some(status) = status {
                 ensure!(
                     fs::read(directory.join(format!("boot-{}", instance.generation)))
                         .is_ok_and(|bytes| bytes == b"ready"),
@@ -3644,7 +3666,7 @@ fn run_vm<Backing>(
     let mut filesystems = Vec::new();
     for (index, mount) in instance.config.mounts.iter().enumerate() {
         let tag = format!("pvisor-volume-{index}");
-        let source_file = mount.volume.is_none() && !mount.staged && mount.source.is_file();
+        let source_file = mount.is_file_bind(&instance.config);
         let source = if source_file {
             file_shares.push(file_bind::Share::new(&directory, &mount.source)?);
             file_shares.last().unwrap().path()

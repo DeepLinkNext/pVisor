@@ -18,6 +18,23 @@ pub(super) enum Condition {
 pub(super) struct Dependency {
     #[serde(default)]
     condition: Condition,
+    #[serde(
+        default,
+        rename = "required",
+        deserialize_with = "required",
+        skip_serializing
+    )]
+    _required: (),
+}
+
+fn required<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    if values::boolean(d)? {
+        Ok(())
+    } else {
+        Err(serde::de::Error::custom(
+            "optional dependencies are unsupported",
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -202,7 +219,20 @@ impl Project {
         service: &str,
         deadline: Instant,
     ) -> anyhow::Result<()> {
+        self.wait_dependencies_until(store, service, deadline, &|| false)
+    }
+
+    pub(super) fn wait_dependencies_until(
+        &self,
+        store: &Store,
+        service: &str,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<()> {
         for (dependency, condition) in self.document.services[service].depends_on.entries() {
+            if cancelled() {
+                break;
+            }
             // Project::up has already started this dependency in topological
             // order. A fast-exiting process need not remain running for the
             // dependent to start. This is distinct from --wait readiness.
@@ -214,7 +244,7 @@ impl Project {
                 instances.len() == 1,
                 "dependency {dependency} has no unique container"
             );
-            self.wait_condition(store, &instances[0], condition, deadline)?;
+            self.wait_condition(store, &instances[0], condition, deadline, cancelled)?;
         }
         Ok(())
     }
@@ -233,7 +263,7 @@ impl Project {
         } else {
             Condition::Started
         };
-        self.wait_condition(store, instance, condition, deadline)
+        self.wait_condition(store, instance, condition, deadline, &|| false)
     }
 
     fn wait_condition(
@@ -242,8 +272,12 @@ impl Project {
         instance: &Instance,
         condition: Condition,
         deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<()> {
         loop {
+            if cancelled() {
+                return Ok(());
+            }
             let current = store.resolve(&instance.id)?;
             ensure!(
                 current.owner_epoch == instance.owner_epoch

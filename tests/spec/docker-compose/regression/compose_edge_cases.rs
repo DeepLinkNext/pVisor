@@ -100,6 +100,126 @@ fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh"]
+fn compose_native_secret_is_read_only_and_scoped_to_granted_service() {
+    let case = Case::new();
+    let file = case.root().join("input");
+    fs::write(&file, "example\n").unwrap();
+    case.write(serde_json::json!({
+        "services": {
+            "app": {"image": "fixture:latest", "secrets": ["message"]},
+            "other": {"image": "fixture:latest"}
+        },
+        "secrets": {"message": {"file": "input"}}
+    }));
+    let result = case.call(&["run", "--rm", "app", "sh", "-ec",
+        "read msg </run/secrets/message; test \"$msg\" = example; ! (echo changed >/run/secrets/message)"], 0);
+    assert!(result.stdout.is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "example\n");
+    case.call(
+        &[
+            "run",
+            "--rm",
+            "other",
+            "sh",
+            "-ec",
+            "test ! -e /run/secrets/message",
+        ],
+        0,
+    );
+    case.call(&["down", "-v"], 0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "example\n");
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh"]
+fn compose_native_build_cache_mounts_are_shared_only_inside_the_build() {
+    let case = Case::new();
+    let context = case.root().join("builder");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("Dockerfile"), r#"FROM fixture:latest AS app
+RUN --mount=type=cache,target=/cache --mount=type=cache,target=/other \
+    test ! -f /cache/check && echo cached >/cache/check && test ! -f /other/check
+RUN --mount=type=cache,target=/cache ["sh","-ec","read v </cache/check; test \"$v\" = cached; echo ok >/result"]
+CMD ["sh","-ec","test ! -f /cache/check && read v </result && echo \"$v\""]
+FROM app AS dev-envs
+RUN <<EOF
+exit 1
+EOF
+"#).unwrap();
+    case.write(serde_json::json!({
+        "services": {"app": {
+            "build": {"context": "./builder", "target": "app", "network": "none"}
+        }}
+    }));
+    for _ in 0..2 {
+        case.call(&["build", "--no-cache"], 0);
+        let result = case.call(&["run", "--rm", "app"], 0);
+        assert_eq!(result.stdout, b"ok\n");
+    }
+    case.call(&["down"], 0);
+    assert!(case.store.instances(true).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh and sleep"]
+fn compose_native_foreground_restart_and_disposable_jobs() {
+    let case = Case::new();
+    case.write(serde_json::json!({
+        "services": {
+            "db": {
+                "image": "fixture:latest", "command": ["sh", "-c", "exec sleep 90"]
+            },
+            "api": {
+                "image": "fixture:latest", "depends_on": ["db"],
+                "environment": {"ROLE": "orders"},
+                "command": ["sh", "-c", "echo ready; exec sleep 90"]
+            },
+            "report": {
+                "image": "fixture:latest", "command": ["sh", "-c", "echo done"]
+            }
+        }
+    }));
+    case.call(&["up", "--wait", "api"], 0);
+    let original = case.instance("api");
+    let db = case.instance("db");
+    let job = case.call(
+        &["run", "--rm", "api", "sh", "-c", "echo \"$ROLE\"; exit 17"],
+        17,
+    );
+    assert_eq!(job.stdout, b"orders\n");
+    assert_eq!(case.store.instances(true).unwrap().len(), 2);
+    case.call(&["restart", "-t", "1", "api"], 0);
+    let restarted = case.instance("api");
+    assert_eq!(original.id, restarted.id);
+    assert_ne!(original.generation, restarted.generation);
+    assert_eq!(case.instance("db").generation, db.generation);
+    for _ in 0..2 {
+        let result = case.call(&["up", "--foreground", "report"], 0);
+        assert_eq!(result.stdout, b"report | done\n");
+    }
+    assert_eq!(
+        case.call(&["logs", "report"], 0).stdout,
+        b"report | done\nreport | done\n"
+    );
+    assert_eq!(
+        case.call(&["logs", "--tail", "all", "--no-log-prefix", "report"], 0)
+            .stdout,
+        b"done\ndone\n"
+    );
+    let tail = case.call(&["logs", "--tail", "1", "--timestamps", "report"], 0);
+    let line = std::str::from_utf8(&tail.stdout).unwrap();
+    let stamp = line
+        .strip_prefix("report | ")
+        .unwrap()
+        .strip_suffix(" done\n")
+        .unwrap();
+    chrono::DateTime::parse_from_rfc3339(stamp).unwrap();
+    case.call(&["down", "-t", "1"], 0);
+    assert!(case.store.instances(true).unwrap().is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Linux virtualization, firmware and an image with GNU sed/coreutils"]

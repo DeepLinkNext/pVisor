@@ -1498,6 +1498,19 @@ fast exit to a later retry. These receipts currently have no automatic GC.
 Untagging the last name retains the image ID and its pool binding. The default
 `docker::build::build` publishes OCI. `build_with_format` also accepts an explicit
 ignore file and Docker schema 2 descriptors. RUN checkpoints stay OCI in both modes.
+`docker::build::check` and both build paths use the same local input parser.
+It resolves global arguments and plans FROM and COPY dependencies backwards
+from the requested target. Stage numbers remain stable across skipped stages.
+Dynamic COPY stage references retain all possible predecessors.
+The parser delimits simple heredocs in skipped stages but does not execute
+heredocs. `RUN --mount=type=cache,target=/path` shares a private directory
+between steps of one build, outside the image and checkpoint. Named COPY
+owners are looked up in the destination stage's passwd/group files at build time.
+Only a local COPY in a reachable stage requires a context snapshot. Checks use the
+same descriptor-relative walk and ignore rules to match literal sources and
+globs. They do not open stores, read COPY payloads, pull bases or execute
+instructions. Variables in source paths and files from completed stages
+are resolved during execution.
 
 `copy_from`/`copy_to` stream regular files and directory trees through guest file
 control while live, or through the stopped merged OverlayCore while holding
@@ -1522,7 +1535,31 @@ containers and legacy records have no membership. Project default networks
 likewise record ownership. Names alone never authorize adoption or cleanup.
 User-defined network allocation reserves both container and service DNS names
 atomically. Local Compose build definitions feed the existing isolated builder;
-build-only services use project/service tags.
+build-only services use project/service tags. `Project::image_names` uses the
+same naming rule, without opening storage. `Project::check_build` and
+`Project::build_with_args` apply invocation-only overrides to the selected
+builds without changing the loaded project. `up` uses the project values.
+`Project::load_with_env_files` selects ordered project interpolation files
+separately from the service environment. Explicit input paths override
+`COMPOSE_FILE` and `COMPOSE_ENV_FILES`; ambiguous multi-file discovery fails
+before lifecycle operations. `COMPOSE_DISABLE_ENV_FILE=1` skips automatic
+`.env` loading. The effective project name is
+available to service interpolation. Optional service env files skip only
+missing paths; raw files preserve literal values. `Project::config_for`
+exports YAML or JSON for a service dependency closure without opening a store.
+Long port and mount declarations use the same admission rules as short forms.
+Explicit default network declarations use the private project network. `expose`
+declares internal TCP ports without publishing them. Local file secrets use
+read-only, single-file shares at `/run/secrets/KEY`. The file-only constraint
+persists in reserved `io.pvisor.compose.file-secret.*` labels so that a
+directory substituted on restart cannot turn a file grant into a tree grant.
+`Project::restart` operates on
+recorded containers. `Project::run_once` attaches a disposable, non-member
+job to the project network without claiming the service alias or ports.
+`Project::up_until` and `stop_attached` fence frontend interruption by owner
+epoch. The owner indexes observed stdout/stderr ends and UTC times beside
+unchanged raw logs. `Store::compose_logs` can start at the latest launch or
+tail lines in each stream; legacy unindexed output has no inferred timestamp.
 The builder stages completed OCI sources on the build workspace's filesystem
 before streaming into the selected pool, allowing an image store on another
 filesystem without cross-device rootfs renames.
@@ -2163,7 +2200,7 @@ output, without chowning host files. Non-root symlink ownership is rejected on
 hosts that cannot represent it; this is not full guest symlink-owner support.
 Failure never publishes a partial stage. Unsupported special files
 and file capabilities fail explicitly. See the CLI README for the Dockerfile
-subset, lack of instruction caching and platform validation limits.
+subset, RUN checkpoint behavior and platform validation limits.
 
 ### Generation-scoped staged binds (Linux only)
 

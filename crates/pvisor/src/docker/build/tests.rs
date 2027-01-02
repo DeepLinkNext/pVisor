@@ -53,6 +53,283 @@ fn options(context: &Path) -> BuildOptions {
     }
 }
 
+#[rstest::rstest]
+#[case::duplicate("FROM scratch AS a\nFROM scratch AS A", "duplicate stage")]
+#[case::global("RUN echo before\nFROM scratch", "only ARG")]
+#[case::missing_base("ARG BASE\nFROM $BASE", "expected FROM")]
+#[case::bad_argv("FROM scratch\nRUN [not-json]", "JSON")]
+#[case::bad_shell("FROM scratch\nSHELL []", "SHELL")]
+#[case::bad_expose("FROM scratch\nEXPOSE 99999", "EXPOSE")]
+#[case::bad_env("FROM scratch\nENV 1NAME=value", "ENV")]
+#[case::bad_stop("FROM scratch\nSTOPSIGNAL NOT_A_SIGNAL", "STOPSIGNAL")]
+#[case::bad_volume("FROM scratch\nVOLUME relative", "VOLUME")]
+#[case::bad_health("FROM scratch\nHEALTHCHECK --retries=0 CMD true", "retries")]
+#[case::bad_copy("FROM scratch\nCOPY --chmod=xyz file /file", "--chmod")]
+#[case::bad_owner("FROM scratch\nCOPY --chown=name: file /file", "--chown")]
+#[case::bad_cache(
+    "FROM scratch\nRUN --mount=type=cache,target=../work true",
+    "destination"
+)]
+#[case::cache_source(
+    "FROM scratch\nRUN --mount=type=cache,target=/a,source=/tmp true",
+    "mount"
+)]
+#[case::overlap(
+    "FROM scratch\nRUN --mount=type=cache,target=/a --mount=type=cache,target=/a/b true",
+    "overlap"
+)]
+#[case::bind("FROM scratch\nRUN --mount=type=bind,target=/a true", "mount")]
+#[case::bad_cache_command("FROM scratch\nRUN --mount=type=cache,target=/a [invalid]", "JSON")]
+#[case::missing_stage("FROM scratch\nCOPY --from=typo /a /a", "typo")]
+#[case::forward_stage("FROM scratch\nCOPY --from=1 /a /a\nFROM scratch", "completed stage")]
+#[case::traversal("FROM scratch\nCOPY ../private /private", "escapes context")]
+fn build_check_names_invalid_input_without_publishing(#[case] text: &str, #[case] reason: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    fs::write(&opts.file, text).unwrap();
+    let error = format!("{:#}", check(&opts, None).unwrap_err());
+    assert!(
+        error.contains("Dockerfile") && error.contains("line ") && error.contains(reason),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[rstest::rstest]
+#[case::named("PACKAGE")]
+#[case::number("1")]
+fn build_check_selects_only_the_requested_prefix(#[case] target: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    opts.target = Some(target.into());
+    opts.build_args.insert("BASE".into(), "scratch".into());
+    fs::write(
+        &opts.file,
+        "\
+ARG BASE
+FROM $BASE AS source
+RUN false
+FROM scratch AS package
+COPY --from=source /file /file
+FROM --platform=foreign/arch unused AS other
+COPY . /all
+",
+    )
+    .unwrap();
+    let inputs = prepare(None, &opts, None).unwrap();
+    assert!(inputs.recipe.local_sources.is_empty());
+    assert_eq!(inputs.recipe.stages.len(), 2);
+    assert_eq!(inputs.recipe.stages[0].base, "scratch");
+    assert_eq!(inputs.recipe.stages[1].name, "package");
+    opts.target = None;
+    assert!(check(&opts, None).is_err());
+}
+
+#[test]
+fn build_copy_named_ownership_uses_only_destination_image_accounts() {
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("context");
+    fs::create_dir(&context).unwrap();
+    let opts = options(&context);
+    fs::write(context.join("passwd"), "worker:x:701:702::/:/bin/false\n").unwrap();
+    fs::write(context.join("group"), "staff:x:707:\n").unwrap();
+    fs::write(context.join("payload"), "text").unwrap();
+    fs::write(
+        &opts.file,
+        "\
+FROM scratch AS data
+COPY payload /payload
+FROM scratch
+COPY passwd /etc/passwd
+COPY group /etc/group
+COPY --from=data --chown=worker:staff /payload /result
+COPY --chown=worker payload /result2
+",
+    )
+    .unwrap();
+    let store = Store::open(root.path().join("store")).unwrap();
+    let image = build(&store, &opts).unwrap();
+    let opened = store.open_image(&image).unwrap();
+    pvisor_overlay_core::backend::materialize_tree(opened.rootfs()).unwrap();
+    for (path, group) in [("result", 707), ("result2", 701)] {
+        let path = opened.rootfs().join(path);
+        let (uid, gid, _) =
+            filesystem::identity(&path, &fs::symlink_metadata(&path).unwrap()).unwrap();
+        assert_eq!((uid, gid), (701, group));
+    }
+    fs::write(
+        &opts.file,
+        "FROM scratch\nCOPY --chown=root:root payload /file",
+    )
+    .unwrap();
+    let error = format!("{:#}", build(&store, &opts).unwrap_err());
+    assert!(error.contains("missing image /etc/passwd"), "{error}");
+    assert_eq!(
+        store.local_image("example:test").unwrap().unwrap().id,
+        image.id
+    );
+}
+
+#[test]
+fn build_skips_unrelated_stages_without_renumbering_copy_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("src");
+    fs::create_dir(&context).unwrap();
+    let opts = options(&context);
+    fs::write(context.join("data"), b"kept").unwrap();
+    fs::write(
+        &opts.file,
+        "\
+FROM scratch AS unused
+COPY absent /absent
+RUN false
+FROM scratch AS source
+COPY data /data
+FROM source AS derived
+ENV OK=yes
+FROM scratch AS package
+COPY --from=2 /data /data
+",
+    )
+    .unwrap();
+    let inputs = prepare(None, &opts, None).unwrap();
+    let selected: Vec<_> = inputs.recipe.stages.iter().map(|s| s.needed).collect();
+    assert_eq!(selected, [false, true, true, true]);
+    check(&opts, None).unwrap();
+    let store = Store::open(dir.path().join("store")).unwrap();
+    let image = build(&store, &opts).unwrap();
+    let opened = store.open_image(&image).unwrap();
+    assert_eq!(
+        pvisor_overlay_core::backend::read_at(&opened.rootfs().join("data"), 0, 4)
+            .unwrap()
+            .unwrap(),
+        b"kept"
+    );
+}
+
+#[test]
+fn build_check_delimits_unused_heredocs_without_discovering_fake_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    fs::write(
+        &opts.file,
+        "\
+FROM scratch AS tools
+RUN <<-'BODY'
+FROM scratch AS fake
+COPY missing /fake
+\tBODY
+FROM scratch AS builder
+COPY data /data
+FROM builder AS dev-envs
+RUN <<EOF
+exit 3
+EOF
+COPY --from=another/image / /",
+    )
+    .unwrap();
+    fs::write(dir.path().join("data"), "ok").unwrap();
+    opts.target = Some("builder".into());
+    let recipe = prepare(None, &opts, None).unwrap().recipe;
+    assert_eq!(recipe.stages.len(), 2);
+    assert_eq!(recipe.local_sources, [(7, "data".into())]);
+    for (target, reason) in [
+        ("fake", "unknown target"),
+        ("tools", "heredoc"),
+        ("dev-envs", "heredoc"),
+    ] {
+        opts.target = Some(target.into());
+        let error = format!("{:#}", check(&opts, None).unwrap_err());
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[rstest::rstest]
+#[case::unterminated(
+    "FROM scratch AS ok\nFROM ok\nRUN <<EOF\nFROM scratch",
+    "unterminated heredoc"
+)]
+#[case::base(
+    "FROM scratch AS base\nRUN <<EOF\ntrue\nEOF\nFROM base AS ok",
+    "heredoc"
+)]
+#[case::copy(
+    "FROM scratch AS base\nRUN --mount=type=secret true\nFROM scratch AS ok\nCOPY --from=0 /a /b",
+    "mount"
+)]
+fn build_check_rejects_malformed_or_required_unsupported_steps(
+    #[case] text: &str,
+    #[case] reason: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    opts.target = Some("ok".into());
+    fs::write(&opts.file, text).unwrap();
+    let error = format!("{:#}", check(&opts, None).unwrap_err());
+    assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn build_check_keeps_possible_dynamic_copy_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    fs::write(&opts.file, "FROM scratch AS a\nCOPY missing /x\nFROM scratch AS b\nFROM scratch\nARG WHICH=b\nCOPY --from=$WHICH /x /x\n").unwrap();
+    assert!(
+        check(&opts, None)
+            .unwrap_err()
+            .to_string()
+            .contains("missing")
+    );
+}
+
+#[test]
+fn build_check_globs_see_only_included_entries_and_never_follow_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("context");
+    fs::create_dir_all(context.join("src")).unwrap();
+    fs::write(context.join("src/app.go"), "app").unwrap();
+    fs::write(dir.path().join("outside.go"), "outside").unwrap();
+    symlink("..", context.join("link")).unwrap();
+    let opts = options(&context);
+    let copy = |source| {
+        fs::write(&opts.file, format!("FROM scratch\nCOPY {source} /src/")).unwrap();
+        check(&opts, None)
+    };
+    copy("./src/*.go").unwrap();
+    copy("link").unwrap();
+    assert!(copy("link/*.go").is_err());
+    assert!(copy("link/outside.go").is_err());
+    fs::write(context.join(".dockerignore"), "src\n!src/missing\n").unwrap();
+    assert!(copy("src").is_err());
+    assert!(copy("src/*.go").is_err());
+    fs::write(context.join(".dockerignore"), "src\n!src/app.go\n").unwrap();
+    copy("src").unwrap();
+    copy("src/*.go").unwrap();
+    copy(".").unwrap();
+}
+
+#[test]
+fn build_check_reports_available_targets_and_does_not_follow_a_broken_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    fs::write(
+        dir.path().join("Containerfile"),
+        "FROM scratch AS stage\nFROM stage AS deploy",
+    )
+    .unwrap();
+    symlink("missing", &opts.file).unwrap();
+    assert_eq!(default_file(dir.path()), opts.file);
+    assert!(check(&opts, None).is_err());
+    fs::remove_file(&opts.file).unwrap();
+    opts.file = default_file(dir.path());
+    opts.target = Some("typo".into());
+    let error = check(&opts, None).unwrap_err().to_string();
+    assert!(
+        error.contains("unknown target") && error.contains("stage, deploy"),
+        "{error}"
+    );
+}
+
 fn stage_store(work: &Path) -> Store {
     Store::open(work.join("store")).unwrap()
 }
@@ -70,9 +347,8 @@ fn checkpoint_fixture() -> (tempfile::TempDir, Store, Built) {
         &options(&context),
     )
     .unwrap();
-    stage
-        .copy("payload /payload", &BTreeMap::new(), &context, &[])
-        .unwrap();
+    let inputs = copy_sources("payload /payload", &BTreeMap::new(), &context, &[]).unwrap();
+    stage.copy(inputs).unwrap();
     let built = stage
         .finish(
             work.path(),
@@ -566,10 +842,17 @@ fn target_stops_before_unneeded_bases_and_invalid_requests_do_not_execute() {
     fs::write(context.join("Dockerfile"), "FROM scratch AS selected\nCOPY payload /payload\nFROM do-not-pull.invalid/image\nRUN false\n").unwrap();
     let store = Store::open(work.path().join("store")).unwrap();
     let mut opts = options(&context);
-    opts.target = Some("selected".into());
-    assert!(build(&store, &opts).is_ok());
-    opts.target = Some("0".into());
-    assert!(build(&store, &opts).is_ok());
+    for target in ["selected", "0"] {
+        opts.target = Some(target.into());
+        let image = build(&store, &opts).unwrap();
+        let opened = store.open_image(&image).unwrap();
+        assert_eq!(
+            pvisor_overlay_core::backend::read_at(&opened.rootfs().join("payload"), 0, 4)
+                .unwrap()
+                .unwrap(),
+            b"kept"
+        );
+    }
     opts.target = Some("missing".into());
     assert!(
         build(&store, &opts)

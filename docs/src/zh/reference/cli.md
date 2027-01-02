@@ -235,6 +235,79 @@ pvisor compose down
 `down` 默认保留镜像与托管卷。迁移现有 Compose 项目前请核对支持的参数和示例。
 [Compose 命令范围](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
+没有健康检查时，`up --wait` 只确认服务正在运行。此时服务器可能还没开始监听端口，
+第一个 HTTP 请求仍可能失败。要等到 HTTP 接口可用，请在 `healthcheck.test`
+中从服务内部请求该接口。如果另一个服务启动时就需要该接口，把这项依赖的
+`condition` 设为 `service_healthy`。
+
+在终端里，`pvisor compose up` 会跟随本次启动的服务输出。Ctrl+C 停止挂接的服务，
+保留容器。重定向输出时，请显式选择 `--foreground`、`-d` 或 `--wait`。
+在演示服务运行期间，可以执行：
+
+```bash
+pvisor compose logs --tail 20 --timestamps web
+pvisor compose run --rm web python --version
+pvisor compose restart web
+```
+
+`logs --tail N` 分别显示每个输出流的最后 N 行。加 `-f` 持续跟随，
+`--tail 0 -f` 只显示新输出。时间戳是宿主观察到输出的 UTC 时间，
+并非 Guest 事件时间。没有时间记录的历史日志显示 `[unknown]`。
+`--tail all` 选择全部历史日志。`logs` 和前台 `up` 都支持 `--no-log-prefix`
+和 `--timestamps`。
+`run --rm` 启动非交互临时容器，沿用服务入口、环境和挂载，不发布服务端口，
+退出时删除临时容器并返回命令退出码。依赖服务会保留，用 `--no-deps` 可跳过依赖。
+`restart` 复用原容器和已记录的配置。要应用新镜像或配置，请用 `up`。
+
+先使用 `-f FILE`，其次是 `COMPOSE_FILE`，都未设置时才自动查找。
+指定的文件无效、指定多个路径或自动发现 override 文件时，会在操作项目前报错。
+用 `-f` 明确选择一个文件；同一目录下的不同环境请用 `-p` 区分项目名。
+未传 `-f` 时，调用目录的 `.env` 可以设置 `COMPOSE_FILE`，且优先于所选项目的 `.env`。
+`COMPOSE_DISABLE_ENV_FILE=1` 禁止自动读取 `.env`。
+`COMPOSE_ENV_FILES=base.env,dev.env` 可替换自动加载的文件，显式 `--env-file` 优先。
+
+`pvisor compose --env-file dev.env config` 使用调用目录下的 `dev.env`，
+替代项目可选的 `.env`。可以重复传入 `--env-file`，后面的文件覆盖前面的文件，
+Shell 变量优先级最高。服务级 `env_file` 路径仍相对于 Compose 文件所在目录。
+服务的 `env_file` 列表中，`{path: local.env, required: false}` 允许文件缺失，
+`{path: literal.env, format: raw}` 保留引号和美元符号。服务中的
+`${COMPOSE_PROJECT_NAME}` 使用实际项目名，包括 `-p` 指定的名称。
+
+`networks: [default]` 使用项目网络。`expose` 声明内部 TCP 端口，不发布到宿主。
+服务的 `secrets: [key]` 将顶层 `secrets: {key: {file: ./input}}` 中的普通文件
+只读挂载到 `/run/secrets/key`。请把文件放在构建上下文之外。文件绑定要求
+与容器存储在同一文件系统，且有创建硬链接的权限。不支持自定义目标、属主或权限。
+
+`pvisor compose config --format json web` 导出解析后的服务、依赖及其使用的命名卷。
+用 `config --volumes` 列出声明的卷键名，或用 `config --networks` 查看默认网络。
+导出结果采用 pVisor 可重新加载的配置格式。TCP 端口支持数字和长格式映射，
+例如 `{target: 8000, published: 8080, host_ip: 127.0.0.1}`。
+长格式挂载要求指定 `type: bind` 或 `type: volume`、`source` 和 `target`，
+可选 `read_only`。绑定源必须已存在，不支持自动创建宿主路径。
+
+如果服务声明了 `build: ./web`，路径相对于 Compose 文件所在目录。
+未指定 `build.dockerfile` 时，pVisor 先在构建上下文中查找 `Dockerfile`，
+再查找 `Containerfile`。发布前可以先查看镜像名并检查构建输入：
+
+```bash
+pvisor compose config --images
+pvisor compose build --check --with-dependencies web
+pvisor compose build --build-arg VERSION=1 web
+```
+
+`config --images` 按 `config --services` 的顺序为每个服务输出一个镜像引用，
+未设置 `image` 的服务使用 `<project>-<service>:latest`。此命令不读取 Dockerfile。
+`compose build` 跳过只有镜像、没有构建配置的服务。指定服务名时默认只构建这些服务；
+加上 `--with-dependencies` 会按 `depends_on` 递归纳入依赖服务。
+`--check` 使用相同的服务选择规则，检查范围与[单独构建镜像](#image-builds)一致。
+可重复传入 `--build-arg NAME[=VALUE]`，覆盖所有选中构建的 `build.args`，同名取最后一个值。
+`NAME=` 设置空值；`NAME` 仅在宿主变量存在时转发。覆盖只对本次构建生效，
+不改变 Compose 插值。用 `compose up -d --no-build` 启动已构建的镜像。
+
+在 `build.args`、`environment` 和 `labels` 映射中，`PORT: 8000` 和
+`DEBUG: false` 会转换为字符串 `8000` 和 `false`。版本号如 `"2.00"` 请加引号，
+以保留末尾的零。
+
 ### 容器绑定挂载暂存（仅 Linux） {#container-staged-binds}
 
 使用 pVisor 扩展 `-v HOST:GUEST:stage`，先审查绑定挂载的改动，再写回已有宿主目录。
@@ -322,9 +395,10 @@ pvisor network rm dev
 
 同网络成员支持 IPv4 TCP、UDP、ICMP 和定向 ARP；外部出口仍受 TCP/DNS profile 限制。成员互访无需 `-p`，宿主访问才需端口发布。当前只支持允许范围内的 IPv4 /24，每个容器一个网络；IPv6、host 网络和 connect/disconnect 不支持。停止的容器仍保留地址与网络关联，需先删除容器再删除网络。
 
-### 镜像构建
+### 镜像构建 {#image-builds}
 
 ```bash
+pvisor build --check .
 pvisor build -t app:local --network=none .
 pvisor run --rm app:local
 pvisor build -f Dockerfile --build-arg VERSION=1 \
@@ -336,17 +410,32 @@ pvisor build -f Dockerfile --build-arg VERSION=1 \
 `-o type=oci,dest=PATH`、`--network default/none`、`--cpus`、`-m/--memory`、
 `--timeout`（每条 RUN 的秒数，默认 600）和 `--progress auto/plain`。
 未指定 `-f` 时，`build` 先查找 `Dockerfile`，再查找 `Containerfile`。
+`--check` 检查上下文目录、Dockerfile 语法、原生平台、目标阶段和忽略规则，
+不打开镜像存储、不拉取镜像、不启动 VM。`--target` 接受阶段名或从 0 开始的序号。
+`--check -q` 成功时不输出。预检在应用忽略规则后，用目录项匹配本地 COPY
+路径和通配符，不读取文件内容，也不跟随符号链接。含变量的路径、前序阶段的文件、
+存储边界和 RUN 结果需要实际构建才能验证。预检时不要传 `--pull`、`--no-cache`、
+`--iidfile` 或 `--output`。
+
+标准错误流中的进度显示阶段名和步骤序号。只执行目标阶段（默认最后一个阶段）及其
+`FROM`、`COPY --from` 依赖。无关阶段不会拉镜像或运行命令。
+如果 `COPY --from` 中含有变量，就保留所有前序阶段。跳过阶段不会改变数字引用的编号。
+跳过的阶段可包含有结束标记的简单 heredoc，构建器只识别其边界，不执行内容。
+`RUN --mount=type=cache,target=/path` 在一次构建的多个步骤间共享私有目录，
+其中的数据不写入镜像或检查点。不要假设缓存中已有数据。
+
 `--format docker` 将清单和描述符的媒体类型从默认的 OCI 改为 Docker schema 2。
 `--output type=oci` 仍导出镜像布局，不是 Docker archive。
 
-每条 RUN 使用新 VM，只能写入私有 rootfs overlay。上下文先捕获为私有副本，
+每条 RUN 使用新 VM，可写入私有 rootfs overlay 和本次构建的缓存目录。上下文先捕获为私有副本，
 仅由 COPY 复制，RUN 不挂载上下文。超时或失败会回收 VMM；前端死亡会关闭
 生命周期管道并终止 VMM。后台进程不能跨 RUN 存活。默认网络沿用公开 IPv4
 TCP/DNS 策略；`none` 不创建网卡。CPU/内存参数设置整个 VM 的资源。
 
 支持的 Dockerfile 指令包括 FROM/AS、RUN、本地 COPY、已完成阶段的 COPY --from、
 ARG、ENV、WORKDIR、USER、CMD、ENTRYPOINT、SHELL、LABEL、EXPOSE、VOLUME 元数据和
-STOPSIGNAL。COPY 支持 JSON/glob、数字 --chown 和八进制 --chmod。
+STOPSIGNAL。COPY 支持 JSON/glob、数字或名称形式的 `--chown` 和八进制 `--chmod`。
+实际构建时从目标镜像的 `/etc/passwd` 和 `/etc/group` 解析名称，预检只校验语法。
 `--ignorefile PATH` 替换默认忽略规则。未指定时优先读取 `<定义文件>.dockerignore`。
 `Containerfile` 优先读取 `.containerignore`，其次是 `.dockerignore`；其他定义文件顺序相反。
 变量支持简单 `$NAME`/`${NAME}` 展开。
@@ -357,8 +446,8 @@ STOPSIGNAL。COPY 支持 JSON/glob、数字 --chown 和八进制 --chmod。
 成功的 RUN 会发布本地文件系统和配置检查点。命中缓存时跳过该 RUN 的 VM 启动。
 `--no-cache` 跳过缓存读取，并刷新成功的检查点。使用 `pvisor builder prune` 清理可删除的检查点。
 
-这是 Docker build 子集：拒绝远程/stdin 上下文、ADD、ONBUILD、heredoc、RUN mount、
-secret/SSH/cache mount、名称形式 COPY 属主、外部镜像 COPY、扩展变量替换、
+这是 Docker build 子集：拒绝远程/stdin 上下文、ADD、ONBUILD、执行 heredoc、
+非缓存类型的 RUN 挂载、外部镜像 COPY、扩展变量替换、
 异构执行、设备节点和文件 capabilities。COPY 源路径不能穿过符号链接。
 尚不支持推送到 OCI registry、Docker archive 导出或多平台构建。Apple Silicon/HVF 有原生验收覆盖，
 Linux/KVM 需要单独进行运行时验收。

@@ -1,5 +1,6 @@
 //! Sequential Dockerfile builds. Each RUN self-executes a fresh native VM;
-//! only its private overlay is writable. No Docker daemon or host shell is used.
+//! only its private overlay and build-scoped caches are writable.
+//! No Docker daemon or host shell is used.
 #![deny(missing_docs)]
 use super::*;
 use pvisor_core::persistence::Persistence;
@@ -51,14 +52,163 @@ pub struct BuildOptions {
     pub output: Option<PathBuf>,
 }
 
+/// Select the default definition without following a dangling Dockerfile link.
+/// Only an absent Dockerfile permits falling back to Containerfile. Explicit
+/// file paths must bypass this lookup.
+pub fn default_file(context: &Path) -> PathBuf {
+    let file = context.join("Dockerfile");
+    match file.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => context.join("Containerfile"),
+        _ => file,
+    }
+}
+
+/// Validate an explicit build argument name, including bare names before
+/// looking them up in the host environment.
+pub fn validate_arg_name(key: &str) -> anyhow::Result<()> {
+    ensure!(
+        dockerfile::valid_variable(key),
+        "invalid build argument name: {key}"
+    );
+    Ok(())
+}
+
+struct Inputs {
+    context: PathBuf,
+    recipe: dockerfile::Recipe,
+    ignore: filesystem::Ignore,
+}
+
+/// Check local inputs, instruction syntax, stages and visible literal COPY sources.
+/// Reads directory entries, not COPY payloads. Does not open storage, pull images,
+/// run commands or write outputs. Store overlap, dynamic paths, named owner
+/// lookup and the contents of previous stages require a real build.
+pub fn check(options: &BuildOptions, ignore_file: Option<&Path>) -> anyhow::Result<()> {
+    let Inputs {
+        context,
+        recipe,
+        ignore,
+    } = prepare(None, options, ignore_file)?;
+    if recipe.local_sources.is_empty() {
+        return Ok(());
+    }
+    let mut missing = BTreeMap::new();
+    let mut patterns = vec![];
+    for (line, source) in recipe.local_sources {
+        // The base image may supply variables that are unknown until it is pulled.
+        if source.contains('$') {
+            continue;
+        }
+        let path = source.trim_matches('/');
+        if let Some(pattern) = copy_pattern(path).with_context(|| {
+            format!(
+                "{:?} line {line}: invalid COPY pattern {source:?}",
+                options.file
+            )
+        })? {
+            patterns.push((line, source, pattern));
+        } else {
+            let relative: PathBuf = Path::new(path)
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect();
+            if !relative.as_os_str().is_empty() {
+                missing.entry(relative).or_insert((line, source));
+            }
+        }
+    }
+    filesystem::inspect_context(&context, &ignore, &mut |path| {
+        missing.remove(path);
+        patterns.retain(|(_, _, pattern)| !pattern.is_match(path));
+    })
+    .with_context(|| format!("cannot inspect build context {context:?}"))?;
+    if let Some((line, source)) = missing
+        .into_values()
+        .chain(patterns.into_iter().map(|(line, source, _)| (line, source)))
+        .min_by_key(|(line, _)| *line)
+    {
+        bail!(
+            "{:?} line {line} (COPY): source {source:?} is missing or excluded by ignore rules in {context:?}",
+            options.file
+        );
+    }
+    Ok(())
+}
+
+fn prepare(
+    store: Option<&Store>,
+    options: &BuildOptions,
+    ignore_file: Option<&Path>,
+) -> anyhow::Result<Inputs> {
+    ensure!(options.cpus > 0, "build requires at least one vCPU");
+    ensure!(
+        options.memory_mib >= 16,
+        "build requires at least 16 MiB of memory"
+    );
+    ensure!(!options.timeout.is_zero(), "build timeout must be positive");
+    if let Some(platform) = &options.platform {
+        require_native_platform(platform)?;
+    }
+    for tag in &options.tags {
+        validate_tag(tag)?;
+    }
+    for key in options.build_args.keys() {
+        validate_arg_name(key)?;
+    }
+    ensure!(
+        options.build_args.values().all(|v| !v.contains('\0')),
+        "build argument contains NUL"
+    );
+    let context = options
+        .context
+        .canonicalize()
+        .with_context(|| format!("cannot open local build context {:?}", options.context))?;
+    ensure!(
+        context.is_dir(),
+        "build context is not a directory: {context:?}"
+    );
+    if let Some(store) = store {
+        for authority in [
+            &store.root,
+            &store.images.root,
+            &crate::host_transport::host_authority_root()?,
+            &socket_directory()?,
+        ] {
+            ensure!(
+                !context.starts_with(authority) && !authority.starts_with(&context),
+                "build context overlaps private storage/control authority"
+            );
+        }
+    }
+    let text = read_text(&options.file).with_context(|| {
+        if options.file == options.context.join("Containerfile") {
+            format!(
+                "cannot read Dockerfile or Containerfile at {:?}",
+                options.file
+            )
+        } else {
+            format!("cannot read Dockerfile at {:?}", options.file)
+        }
+    })?;
+    let recipe = dockerfile::parse(&text, &options.build_args, options.target.as_deref())
+        .map_err(|error| anyhow::anyhow!("{:?}: {error:#}", options.file))?;
+    let ignore = ignore_rules(&context, &options.file, ignore_file)?;
+    Ok(Inputs {
+        context,
+        recipe,
+        ignore,
+    })
+}
+
 /// Build and register a native image using private overlays and fresh RUN VMs.
 ///
 /// All writers exit and the VMM is reaped before COPY, export or publication.
 /// Failure keeps prior tags unchanged; successful registry pulls may be retained.
 /// Scratch and multi-stage builds, common configuration instructions and local
 /// COPY are supported. Successful RUN checkpoints are reused locally and builds
-/// export one flattened filesystem layer. Non-local contexts, ADD, ONBUILD,
-/// RUN mounts/heredocs and foreign execution are rejected. The calling binary
+/// export one flattened filesystem layer. RUN cache mounts share scratch
+/// directories only within this build. Non-local contexts, ADD, ONBUILD,
+/// other RUN mounts, heredoc execution and foreign execution are rejected. The calling binary
 /// must dispatch [`super::internal_if_requested`] before ordinary startup.
 pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
     build_with_format(store, options, ImageFormat::Oci, None)
@@ -82,188 +232,132 @@ pub fn build_with_format(
     format: ImageFormat,
     ignore_file: Option<&Path>,
 ) -> anyhow::Result<Image> {
-    ensure!(
-        options.cpus > 0 && options.memory_mib >= 16 && !options.timeout.is_zero(),
-        "invalid build resource/time budget"
-    );
-    if let Some(platform) = &options.platform {
-        require_native_platform(platform)?;
-    }
-    for tag in &options.tags {
-        validate_tag(tag)?;
-    }
-    for key in options.build_args.keys() {
-        ensure!(
-            dockerfile::valid_variable(key),
-            "invalid build argument {key}"
-        );
-    }
-    ensure!(
-        options.build_args.values().all(|v| !v.contains('\0')),
-        "build argument contains NUL"
-    );
-    let context = options
-        .context
-        .canonicalize()
-        .context("build context must be an existing local directory")?;
-    ensure!(context.is_dir(), "build context is not a directory");
-    for authority in [
-        &store.root,
-        &store.images.root,
-        &crate::host_transport::host_authority_root()?,
-        &socket_directory()?,
-    ] {
-        ensure!(
-            !context.starts_with(authority) && !authority.starts_with(&context),
-            "build context overlaps private storage/control authority"
-        );
-    }
-    let instructions =
-        dockerfile::parse(&read_text(&options.file).context("cannot read Dockerfile")?)?;
-    if let Some(target) = &options.target {
-        let stages: Vec<_> = instructions.iter().filter(|i| i.name == "FROM").collect();
-        ensure!(
-            target.parse::<usize>().is_ok_and(|i| i < stages.len())
-                || stages.iter().any(|i| {
-                    words(&i.value).is_ok_and(|v| {
-                        v.len() >= 3
-                            && v[v.len() - 2].eq_ignore_ascii_case("AS")
-                            && v.last().unwrap().eq_ignore_ascii_case(target)
-                    })
-                }),
-            "unknown target stage {target}"
-        );
-    }
+    let Inputs {
+        context,
+        recipe,
+        ignore,
+    } = prepare(Some(store), options, ignore_file)?;
     let builds = store.root.join("builds");
     private_directory(&builds)?;
     let work = tempfile::Builder::new()
         .prefix("build-")
         .tempdir_in(&builds)?;
     let snapshot = work.path().join("context");
-    let ignore = filesystem::Ignore::new(&ignore_rules(&context, &options.file, ignore_file)?)?;
-    // Without COPY no instruction reads context files. Concurrent builds may
-    // legitimately be writing their logs there.
-    if instructions
-        .iter()
-        .any(|instruction| instruction.name == "COPY")
-    {
+    // COPY --from only reads completed stages, not the local context.
+    if !recipe.local_sources.is_empty() {
         filesystem::snapshot(&context, &snapshot, &ignore)?;
     }
-    let private = Store::open(work.path().join("store"))?;
     // Hold a shared lease until publication: prune cannot remove a live build's
     // checkpoints. Per-key locks serialize identical RUNs across builders.
-    let cache = cache::Cache::open(store)?;
-    let _lease = cache.lease(false)?;
-    let mut chain = String::new();
-    let mut stages: Vec<(String, Built)> = Vec::new();
-    let mut current: Option<Stage> = None;
-    let native = native_platform();
-    let arch = native.strip_prefix("linux/").unwrap();
-    let mut global = BTreeMap::from([
-        ("TARGETPLATFORM".into(), native.clone()),
-        ("BUILDPLATFORM".into(), native.clone()),
-        ("TARGETARCH".into(), arch.into()),
-        ("TARGETOS".into(), "linux".into()),
-    ]);
-    let mut args = BTreeMap::new();
-    let mut selected = None;
-    for instruction in instructions {
+    let builder = Builder {
+        store,
+        private: Store::open(work.path().join("store"))?,
+        cache: cache::Cache::open(store)?,
+        work: work.path(),
+        snapshot,
+        options,
+        globals: recipe.globals,
+    };
+    let _lease = builder.cache.lease(false)?;
+    let mut stages = Vec::new();
+    for input in recipe.stages {
+        if !input.needed {
+            stages.push((input.name, None));
+            continue;
+        }
+        let (name, built) = build_stage(&builder, input, &stages)?;
+        stages.push((name, Some(built)));
+    }
+    let mut result = stages
+        .pop()
+        .and_then(|(_, built)| built)
+        .context("missing target stage")?;
+    if format == ImageFormat::Docker {
+        result.docker_manifest()?;
+    }
+    if let Some(output) = &options.output {
+        export_layout(&result.layout, output)?;
+    }
+    publish(store, &result, &options.tags)
+}
+
+struct Builder<'a> {
+    store: &'a Store,
+    private: Store,
+    cache: cache::Cache,
+    work: &'a Path,
+    snapshot: PathBuf,
+    options: &'a BuildOptions,
+    globals: BTreeMap<String, String>,
+}
+
+fn build_stage(
+    builder: &Builder<'_>,
+    input: dockerfile::Stage,
+    stages: &[(String, Option<Built>)],
+) -> anyhow::Result<(String, Built)> {
+    let options = builder.options;
+    let cache = &builder.cache;
+    let private = &builder.private;
+    if !options.quiet {
+        eprintln!(
+            "[{} 1/{}] FROM {}",
+            input.name,
+            input.steps.len() + 1,
+            input.from.value
+        );
+    }
+    let from_line = || {
+        format!(
+            "{:?} line {} (FROM) in stage {}",
+            options.file, input.from.line, input.name
+        )
+    };
+    let base = if let Some(index) = stage_index(stages, &input.base) {
+        stages[index].1.clone().context("missing base stage")?
+    } else if input.base == "scratch" {
+        scratch(builder.work).with_context(from_line)?
+    } else {
+        base(builder.store, &input.base, options.pull).with_context(from_line)?
+    };
+    let mut chain = digest(&serde_json::to_vec(&json!([
+        "pvisor-build-run-v1",
+        base.image.digest,
+        base.config,
+        native_platform(),
+        options.cpus,
+        options.memory_mib,
+        options.network,
+        options.timeout
+    ]))?);
+    let mut args = base.args.clone();
+    let mut stage =
+        Stage::new(private.clone(), base, input.name.clone(), options).with_context(from_line)?;
+    let total = input.steps.len() + 1;
+    for (index, instruction) in input.steps.into_iter().enumerate() {
         if !options.quiet {
             eprintln!(
-                "[{}] {} {}",
-                instruction.line, instruction.name, instruction.value
+                "[{} {}/{total}] {} {}",
+                input.name,
+                index + 2,
+                instruction.name,
+                instruction.value
             );
         }
-        let mut execute = || -> anyhow::Result<()> {
+        let mut execute = |mut stage: Stage| -> anyhow::Result<Stage> {
             if instruction.name == "ARG" {
-                let (key, default) = instruction
-                    .value
-                    .split_once('=')
-                    .map_or((instruction.value.as_str(), None), |(k, v)| (k, Some(v)));
-                ensure!(dockerfile::valid_variable(key), "invalid ARG name");
-                let automatic = global.get(key).cloned();
-                let value = options
-                    .build_args
-                    .get(key)
-                    .cloned()
-                    .or(default
-                        .map(|v| {
-                            expanded_words(v, if current.is_some() { &args } else { &global })
-                                .map(|v| v.join(" "))
-                        })
-                        .transpose()?)
-                    .or(automatic);
-                let scope = if current.is_some() {
-                    &mut args
-                } else {
-                    &mut global
-                };
-                if let Some(value) = value {
-                    scope.insert(key.into(), value);
-                }
-                return Ok(());
+                instruction.apply_arg(&mut args, &options.build_args, &builder.globals)?;
+                return Ok(stage);
             }
-            if instruction.name == "FROM" {
-                if let Some(stage) = current.take() {
-                    let name = stage.name.clone();
-                    let built = stage.finish(work.path(), args.clone())?;
-                    let target = options.target.as_ref().is_some_and(|t| {
-                        t.eq_ignore_ascii_case(&name)
-                            || t.parse::<usize>().ok() == Some(stages.len())
-                    });
-                    stages.push((name, built));
-                    if target {
-                        selected = Some(stages.len() - 1);
-                        return Ok(());
-                    }
-                }
-                let mut from = words(&expand(&instruction.value, &global)?)?;
-                if from.first().is_some_and(|v| v.starts_with("--platform=")) {
-                    require_native_platform(from.remove(0).trim_start_matches("--platform="))?;
-                }
-                ensure!(
-                    from.len() == 1 || from.len() == 3 && from[1].eq_ignore_ascii_case("AS"),
-                    "expected FROM image [AS stage]"
-                );
-                let name = from
-                    .get(2)
-                    .cloned()
-                    .unwrap_or_else(|| stages.len().to_string());
-                ensure!(
-                    !stages.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)),
-                    "duplicate stage name"
-                );
-                let base = if let Some(index) = stage_index(&stages, &from[0]) {
-                    stages[index].1.clone()
-                } else if from[0] == "scratch" {
-                    scratch(work.path())?
-                } else {
-                    base(store, &from[0], options.pull)?
-                };
-                args = base.args.clone();
-                chain = digest(&serde_json::to_vec(&json!([
-                    "pvisor-build-run-v1",
-                    base.image.digest,
-                    base.config,
-                    native,
-                    options.cpus,
-                    options.memory_mib,
-                    options.network,
-                    options.timeout
-                ]))?);
-                current = Some(Stage::new(private.clone(), base, name, options)?);
-                return Ok(());
-            }
-            let stage = current.as_mut().context("only ARG may precede FROM")?;
             let mut env = args.clone();
             env.extend(stage.image.env.clone());
-            let inputs = if instruction.name == "COPY" {
-                let (root, sources, _, _, _) =
-                    copy_sources(&instruction.value, &env, &snapshot, &stages)?;
-                Some(cache::fingerprint(&root, &sources)?)
-            } else {
-                None
-            };
+            let copy = (instruction.name == "COPY")
+                .then(|| copy_sources(&instruction.value, &env, &builder.snapshot, stages))
+                .transpose()?;
+            let inputs = copy
+                .as_ref()
+                .map(|(root, sources, ..)| cache::fingerprint(root, sources))
+                .transpose()?;
             chain = digest(&serde_json::to_vec(&json!([
                 chain,
                 instruction.name,
@@ -275,7 +369,7 @@ pub fn build_with_format(
                 "RUN" => {
                     let _key = cache.key_lock(&chain)?;
                     if !options.no_cache
-                        && let Some(built) = cache.load(&chain, work.path())?
+                        && let Some(built) = cache.load(&chain, builder.work)?
                     {
                         if !options.quiet {
                             eprintln!("Using cache");
@@ -283,28 +377,29 @@ pub fn build_with_format(
                         let name = stage.name.clone();
                         let cmd_set = stage.cmd_set;
                         chain = digest(&serde_json::to_vec(&json!([chain, built.image.digest]))?);
-                        *stage = Stage::new(private.clone(), built, name, options)?;
+                        stage = Stage::new(private.clone(), built, name, options)?;
                         stage.cmd_set = cmd_set;
-                        return Ok(());
+                        return Ok(stage);
                     }
-                    let argv = if instruction.value.starts_with('[') {
-                        words(&instruction.value)?
+                    let (command, targets) = dockerfile::run_arguments(&instruction.value)?;
+                    let argv = if command.starts_with('[') {
+                        words(command)?
                     } else {
                         let mut a = stage.shell()?;
-                        a.push(instruction.value.clone());
+                        a.push(command.to_owned());
                         a
                     };
-                    stage.run(argv, &env, options)?;
+                    stage.run(argv, &env, options, targets)?;
                     let name = stage.name.clone();
                     let cmd_set = stage.cmd_set;
-                    let built = current.take().unwrap().finish(work.path(), args.clone())?;
+                    let built = stage.finish(builder.work, args.clone())?;
                     cache.save(&chain, &built)?;
                     chain = digest(&serde_json::to_vec(&json!([chain, built.image.digest]))?);
                     let mut resumed = Stage::new(private.clone(), built, name, options)?;
                     resumed.cmd_set = cmd_set;
-                    current = Some(resumed);
+                    stage = resumed;
                 }
-                "COPY" => stage.copy(&instruction.value, &env, &snapshot, &stages)?,
+                "COPY" => stage.copy(copy.context("missing COPY inputs")?)?,
                 "ENV" => {
                     for (k, v) in dockerfile::assignments(&instruction.value, &env)? {
                         stage.image.env.insert(k, v);
@@ -332,10 +427,6 @@ pub fn build_with_format(
                 }
                 "CMD" | "ENTRYPOINT" | "SHELL" => {
                     let json_form = instruction.value.starts_with('[');
-                    ensure!(
-                        instruction.name != "SHELL" || json_form,
-                        "SHELL requires a JSON string array"
-                    );
                     let argv = if json_form {
                         words(&instruction.value)?
                     } else {
@@ -355,19 +446,12 @@ pub fn build_with_format(
                             stage.config["Cmd"] = json!([]);
                         }
                     } else {
-                        ensure!(!argv.is_empty(), "SHELL cannot be empty");
                         stage.config["Shell"] = json!(argv);
                     }
                 }
                 "EXPOSE" => {
-                    for port in words(&expand(&instruction.value, &env)?)? {
-                        let (number, proto) = port.split_once('/').unwrap_or((&port, "tcp"));
-                        ensure!(
-                            number.parse::<u16>().is_ok_and(|p| p > 0)
-                                && matches!(proto, "tcp" | "udp"),
-                            "invalid EXPOSE port"
-                        );
-                        stage.config["ExposedPorts"][format!("{number}/{proto}")] = json!({});
+                    for port in dockerfile::exposed_ports(&instruction.value, &env)? {
+                        stage.config["ExposedPorts"][&port] = json!({});
                     }
                 }
                 "VOLUME" => {
@@ -394,35 +478,16 @@ pub fn build_with_format(
                 }
                 _ => unreachable!(),
             }
-            Ok(())
+            Ok(stage)
         };
-        execute().with_context(|| {
+        stage = execute(stage).with_context(|| {
             format!(
-                "Dockerfile line {} ({})",
-                instruction.line, instruction.name
+                "{:?} line {} ({}) in stage {}",
+                options.file, instruction.line, instruction.name, input.name
             )
         })?;
-        if selected.is_some() {
-            break;
-        }
     }
-    if let Some(stage) = current.take() {
-        let name = stage.name.clone();
-        stages.push((name, stage.finish(work.path(), args.clone())?));
-    }
-    let index = if let Some(target) = &options.target {
-        stage_index(&stages, target).context("unknown target stage")?
-    } else {
-        stages.len() - 1
-    };
-    let result = &mut stages[index].1;
-    if format == ImageFormat::Docker {
-        result.docker_manifest()?;
-    }
-    if let Some(output) = &options.output {
-        export_layout(&result.layout, output)?;
-    }
-    publish(store, result, &options.tags)
+    Ok((input.name, stage.finish(builder.work, args)?))
 }
 
 fn health_declaration(text: &str) -> anyhow::Result<Value> {
@@ -489,9 +554,16 @@ fn health_declaration(text: &str) -> anyhow::Result<Value> {
     Ok(Value::Object(declaration))
 }
 
-fn ignore_rules(context: &Path, file: &Path, explicit: Option<&Path>) -> anyhow::Result<String> {
+fn ignore_rules(
+    context: &Path,
+    file: &Path,
+    explicit: Option<&Path>,
+) -> anyhow::Result<filesystem::Ignore> {
     let read = |path: &Path| {
-        read_text(path).with_context(|| format!("cannot read ignore file {}", path.display()))
+        let rules = read_text(path)
+            .with_context(|| format!("cannot read ignore file {}", path.display()))?;
+        filesystem::Ignore::new(&rules)
+            .with_context(|| format!("invalid ignore file {}", path.display()))
     };
     if let Some(path) = explicit {
         return read(path);
@@ -512,7 +584,7 @@ fn ignore_rules(context: &Path, file: &Path, explicit: Option<&Path>) -> anyhow:
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(String::new())
+    filesystem::Ignore::new("")
 }
 
 fn read_text(path: &Path) -> io::Result<String> {
@@ -539,15 +611,8 @@ fn read_text(path: &Path) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn stage_index(stages: &[(String, Built)], name: &str) -> Option<usize> {
-    name.parse::<usize>()
-        .ok()
-        .filter(|i| *i < stages.len())
-        .or_else(|| {
-            stages
-                .iter()
-                .position(|(n, _)| n.eq_ignore_ascii_case(name))
-        })
+fn stage_index(stages: &[(String, Option<Built>)], name: &str) -> Option<usize> {
+    dockerfile::stage_index(stages.iter().map(|(n, _)| n.as_str()), name)
 }
 pub(super) fn validate_tag(tag: &str) -> anyhow::Result<()> {
     let (name, suffix) = tag
@@ -851,6 +916,7 @@ impl Stage {
         argv: Vec<String>,
         env: &BTreeMap<String, String>,
         options: &BuildOptions,
+        targets: Vec<&Path>,
     ) -> anyhow::Result<()> {
         self.checkpoint = None;
         ensure!(!argv.is_empty(), "RUN has no command");
@@ -860,6 +926,20 @@ impl Stage {
         profile.env.clone_from(env);
         profile.cwd.clone_from(&self.image.cwd);
         profile.user.clone_from(&self.image.user);
+        // The store belongs to this build's TempDir. Mount contents are
+        // shared between RUNs, never part of the overlay or its checkpoints.
+        for target in targets {
+            let key = digest(target.as_os_str().as_encoded_bytes());
+            let source = self.store.root.join(format!("cache-{}", &key[7..]));
+            private_directory(&source)?;
+            profile.config.mounts.push(Mount {
+                source,
+                target: target.into(),
+                read_only: false,
+                staged: false,
+                volume: None,
+            });
+        }
         self.instance = session.transition(Transition::Start)?.publish()?;
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -905,16 +985,11 @@ impl Stage {
         ensure!(status.success(), "RUN exited with status {}", code);
         Ok(())
     }
-    fn copy(
-        &mut self,
-        value: &str,
-        env: &BTreeMap<String, String>,
-        context: &Path,
-        stages: &[(String, Built)],
-    ) -> anyhow::Result<()> {
+    fn copy(&mut self, inputs: CopySources) -> anyhow::Result<()> {
         self.checkpoint = None;
-        let (root, selected, destination, owner, mode) = copy_sources(value, env, context, stages)?;
+        let (root, selected, destination, owner, mode) = inputs;
         let core = self.core()?;
+        let owner = owner.resolve(&core)?;
         let target = filesystem::path(&destination, &self.image.cwd)?;
         let target = filesystem::resolve(&core, &target, true)?;
         let is_dir = destination.ends_with('/')
@@ -1015,51 +1090,144 @@ impl Stage {
     }
 }
 
-type CopySources = (PathBuf, Vec<PathBuf>, String, (u32, u32), Option<u32>);
+type CopySources = (PathBuf, Vec<PathBuf>, String, CopyOwner, Option<u32>);
 
-// Resolve and validate once for both copying and cache identity. In particular,
-// hashing must never traverse a source symlink that COPY itself would reject.
-fn copy_sources(
+#[derive(Default)]
+struct CopyOwner {
+    user: String,
+    group: Option<String>,
+}
+
+impl CopyOwner {
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        let (user, group) = value
+            .split_once(':')
+            .map_or((value, None), |(u, g)| (u, Some(g)));
+        for part in std::iter::once(user).chain(group) {
+            ensure!(
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
+                "invalid COPY --chown user or group"
+            );
+            if part.bytes().all(|c| c.is_ascii_digit()) {
+                part.parse::<u32>()
+                    .context("invalid COPY --chown numeric ID")?;
+            }
+        }
+        Ok(Self {
+            user: user.into(),
+            group: group.map(str::to_owned),
+        })
+    }
+
+    fn resolve(self, core: &OverlayCore) -> anyhow::Result<(u32, u32)> {
+        if self.user.is_empty() {
+            return Ok((0, 0));
+        }
+        let uid = filesystem::account_id(core, "etc/passwd", &self.user)?;
+        let gid = match self.group {
+            Some(group) => filesystem::account_id(core, "etc/group", &group)?,
+            None => uid,
+        };
+        Ok((uid, gid))
+    }
+}
+
+struct CopyArguments {
+    from: Option<String>,
+    paths: Vec<String>,
+    destination: String,
+    owner: CopyOwner,
+    mode: Option<u32>,
+}
+
+// Before the base image is available, check literal flags and operand syntax.
+// The executor also checks values expanded from the stage environment.
+fn copy_arguments(
     value: &str,
-    env: &BTreeMap<String, String>,
-    context: &Path,
-    stages: &[(String, Built)],
-) -> anyhow::Result<CopySources> {
+    env: Option<&BTreeMap<String, String>>,
+) -> anyhow::Result<CopyArguments> {
     let mut rest = value;
     let mut from = None;
-    let mut owner = (0, 0);
+    let mut owner = CopyOwner::default();
     let mut mode = None;
     while rest.starts_with("--") {
         let (flag, next) = rest
             .split_once(char::is_whitespace)
             .context("COPY has no source")?;
         let (key, val) = flag.split_once('=').context("COPY flags require =value")?;
-        let val = expand(val, env)?;
+        let val = match env {
+            Some(env) => expand(val, env)?,
+            None => val.to_owned(),
+        };
         match key {
             "--from" => from = Some(val),
+            "--chmod" | "--chown" if env.is_none() && val.contains('$') => {}
             "--chmod" => {
-                let parsed = u32::from_str_radix(&val, 8)?;
+                let parsed =
+                    u32::from_str_radix(&val, 8).context("COPY --chmod requires an octal mode")?;
                 ensure!(parsed <= 0o7777, "invalid COPY mode");
                 mode = Some(parsed);
             }
-            "--chown" => {
-                let (a, b) = val.split_once(':').unwrap_or((&val, &val));
-                owner = (
-                    a.parse()
-                        .context("COPY --chown currently requires numeric UID:GID")?,
-                    b.parse()?,
-                );
-            }
+            "--chown" => owner = CopyOwner::parse(&val)?,
             _ => bail!("unsupported COPY flag {key}"),
         }
         rest = next.trim_start();
     }
-    let mut paths = expanded_words(rest, env)?;
+    let mut paths = match env {
+        Some(env) => expanded_words(rest, env)?,
+        None => words(rest)?,
+    };
     ensure!(paths.len() >= 2, "COPY requires sources and destination");
     let destination = paths.pop().unwrap();
+    for source in &paths {
+        ensure!(
+            !Path::new(source)
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "COPY source escapes context"
+        );
+    }
+    Ok(CopyArguments {
+        from,
+        paths,
+        destination,
+        owner,
+        mode,
+    })
+}
+
+fn copy_pattern(source: &str) -> anyhow::Result<Option<globset::GlobMatcher>> {
+    if !source.contains(['*', '?', '[']) {
+        return Ok(None);
+    }
+    let glob = globset::GlobBuilder::new(source.trim_start_matches("./"))
+        .literal_separator(true)
+        .build()?;
+    Ok(Some(glob.compile_matcher()))
+}
+
+// Hashing must never traverse a source symlink that COPY itself would reject.
+fn copy_sources(
+    value: &str,
+    env: &BTreeMap<String, String>,
+    context: &Path,
+    stages: &[(String, Option<Built>)],
+) -> anyhow::Result<CopySources> {
+    let CopyArguments {
+        from,
+        paths,
+        destination,
+        owner,
+        mode,
+    } = copy_arguments(value, Some(env))?;
     let root = if let Some(from) = from {
         stages[stage_index(stages, &from).context("COPY --from must name a completed stage")?]
             .1
+            .as_ref()
+            .context("missing COPY stage")?
             .image
             .cache
             .temporary_root()?
@@ -1087,23 +1255,13 @@ fn copy_sources(
     }
     let mut selected = Vec::new();
     for source in paths {
-        ensure!(
-            !Path::new(&source)
-                .components()
-                .any(|c| c == std::path::Component::ParentDir),
-            "COPY source escapes context"
-        );
         let source = source.trim_start_matches('/').trim_end_matches('/');
-        if source.contains(['*', '?', '[']) {
-            let pattern = globset::GlobBuilder::new(source)
-                .literal_separator(true)
-                .build()?
-                .compile_matcher();
+        if let Some(pattern) = copy_pattern(source)? {
             let before = selected.len();
             scan(&root, Path::new(""), &pattern, &mut selected)?;
             ensure!(
                 selected.len() > before,
-                "COPY source pattern matched no files"
+                "COPY source pattern {source:?} matched no files"
             );
         } else {
             selected.push(PathBuf::from(source));
@@ -1120,8 +1278,9 @@ fn copy_sources(
                 );
             }
         }
-        fs::symlink_metadata(root.join(source))
-            .context("COPY source is missing or excluded by .dockerignore")?;
+        fs::symlink_metadata(root.join(source)).with_context(|| {
+            format!("COPY source {source:?} is missing or excluded by ignore rules")
+        })?;
     }
     Ok((root, selected, destination, owner, mode))
 }

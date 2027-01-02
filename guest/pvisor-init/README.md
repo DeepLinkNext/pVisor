@@ -242,6 +242,7 @@ share from its image destination. Shares carry VMM tags, never host source paths
 a regular guest target, creating a missing target but refusing symlink/directory
 targets. It cannot initialize a managed volume. The host must expose only the
 admitted inode in this share; mounting an entire host parent is not this contract.
+For a file share, PID 1 creates `/run` if absent and rejects a symlink in its place.
 Cold launches may reuse the empty nonsymlink directory left beneath an internal
 file-share mountpoint in the container's writable upper. Existing files, symlinks
 and nonempty directories are refused rather than followed or covered.
