@@ -427,6 +427,8 @@ do not measure net memory savings.
 
 ### RNGK 版本化工作区
 
+`VmPlatform::has_workspace_wal()` 检查内嵌 RNGK、WAL ABI、Stage inode 和 PID 1
+的构建能力，不探测 KVM，也不代替具体启动参数的检查。
 `VmConfiguration::stage_filesystem` 在 Linux x86-64/KVM 的全新 RNGK 虚拟机上
 安装一个 `pvisor-stage` 设备。输入是授权后的无私有尾部 `PVIOCIM1` 或
 `PVSTGIM1` 索引和
@@ -443,6 +445,10 @@ do not measure net memory savings.
 `Bytes` 提供新内容；`Previous` 引用上次成功发布中的普通文件路径和长度，
 即使该对象已经改名也按旧路径取内容。回调必须在内容、日志和外部回执全部持久化后
 才返回成功。失败会锁定该连接的错误状态，不重试未知结果。
+
+`VmConfiguration::on_reported_exit` 仅在 vCPU 正常关机且收到 PID 1 的有效退出
+报告时触发，与 `on_exit` 共用一个回调槽。工作区最终写回失败时 PID 1 不提交报告。
+不能只看退出码 125 来判断：工作负载自身也可能返回 125。
 
 `StageCommit` 串行接收 `StageRequest::Publish` 和 `StageRequest::Restore`。
 成功发布后 VMM 释放普通文件的内容缓冲区，记录发布序号和当时的路径，

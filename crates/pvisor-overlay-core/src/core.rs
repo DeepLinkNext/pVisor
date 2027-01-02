@@ -1714,7 +1714,7 @@ impl OverlayCore {
         }
     }
 
-    fn observe_absence(&self, rel: &Path) -> io::Result<()> {
+    pub(crate) fn observe_absence(&self, rel: &Path) -> io::Result<()> {
         if self.layout.frozen_baseline {
             return Ok(());
         }

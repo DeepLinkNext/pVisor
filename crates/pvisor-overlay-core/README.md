@@ -15,7 +15,12 @@ they must reject view mutations themselves and do not promise fresh observations
 ## Experimental LSM stage
 
 The opt-in `lsm-stage` feature exposes `stage::lsm::{LsmStage, Edit, Revision, StagePack, StageMetadata}`.
-The default runtime, native upper, preimages, seal and Apply protocol are unchanged.
+On Linux `StagePack::project_upper` projects a stopped writer's complete delta
+over its authenticated full baseline into a private empty native upper. The
+caller owns the stage lease and must retain the observations from capture.
+New names record absence against that baseline, not the live host. Reject a
+partial projection; only the runtime can seal the result and authorize review.
+The native preimage, seal and Apply protocols are unchanged.
 Plain `Put` and selected-path `capture` record file contents, not inode
 attributes. `Put` replaces one name rather than writing through a hard link.
 `capture_upper_on` retains native attributes for staged regular files.

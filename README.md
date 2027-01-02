@@ -119,6 +119,13 @@ Choose how its writes reach your project:
 | `./project:/work:rw` | Writes reach the host immediately. |
 | `./project:/work:stage` | Writes stay pending until you accept them. Linux only. |
 
+On Linux x86-64, ordinary image runs prefer the bundled Rust guest (RNGK).
+RNGK defaults to WAL + LSM for [eligible staged binds](apps/cli/README.md#staged-container-binds-linux-only)
+and [VM Session workspaces](crates/pvisor/README.md#rngk-workspace-storage).
+pVisor imports the project into an LSM snapshot and journals guest writes.
+Pause host edits during import. Use `PVISOR_STAGE_BACKEND=native` for a live
+lower directory or `PVISOR_GUEST_KERNEL=linux` for the Linux guest.
+
 On Apple Silicon, [stage the current directory in an offline image VM](docs/src/en/start/first-run.md#macos-stage). Choose a `--workspace-stage` directory outside the project and pass that path to `review`, `apply -i` and `drop -i`.
 
 <a id="linux-preview-host-tools-and-staged-container-binds"></a>
@@ -235,7 +242,7 @@ Check [credentials and network access](https://deeplinknext.github.io/pVisor/gui
 
 ## Benchmarks
 
-In a [30-round Linux/KVM benchmark](docs/src/en/benchmarks/lazy-image-startup.md), Docker pulled the full OCI image. pVisor ran the default Linux guest and fetched data from an Image Pack published before timing began. Both started with empty caches and used the same local HTTPS server.
+In a [30-round Linux/KVM benchmark](docs/src/en/benchmarks/lazy-image-startup.md), Docker pulled the full OCI image. pVisor ran the Linux guest and fetched data from an Image Pack published before timing began. Both started with empty caches and used the same local HTTPS server.
 
 | Task in Python 3.12 slim | Docker: transfer / first output | pVisor: transfer / first output |
 | --- | ---: | ---: |

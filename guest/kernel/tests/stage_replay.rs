@@ -75,7 +75,9 @@ fn main() -> io::Result<()> {
     let mode = args.next().unwrap();
     let count = args.next().unwrap().parse::<usize>().unwrap();
     let dir = root.join("replay");
+    let root_pipe = root.join("root-pipe");
     if mode == "original" {
+        assert!(!root_pipe.try_exists()?);
         assert!(!dir.try_exists()?);
         assert_eq!(fs::read(root.join("cache/new"))?, b"fresh");
         println!("rngk-stage-ok");
@@ -87,6 +89,11 @@ fn main() -> io::Result<()> {
     let alias = dir.join("alias");
     let mut expected = vec![0x5a; 16385];
     let writer = if mode == "write" {
+        // SAFETY: the absolute path is NUL-terminated.
+        assert_eq!(
+            unsafe { mkfifo(c"/pvisor-stage/root-pipe".as_ptr(), 0o600) },
+            0
+        );
         fs::create_dir(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o2775))?;
         fs::create_dir(dir.join("objects"))?;
@@ -102,6 +109,7 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
+    assert!(fs::metadata(root_pipe)?.file_type().is_fifo());
     check_inodes(&dir, writer.as_ref())?;
     assert_eq!(fs::metadata(&dir)?.mode() & 0o7777, 0o2775);
     assert_eq!(fs::metadata(dir.join("objects"))?.mode() & 0o2000, 0o2000);

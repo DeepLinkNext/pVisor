@@ -156,6 +156,10 @@ pub trait RuntimeSupport {
     /// Whether this build embeds the selected payload. Does not unpack it
     /// or check backend support; construction validates platform support.
     fn has_embedded_kernel(kernel: GuestKernel) -> bool;
+    /// Whether this build can supply a fresh Linux x86-64 RNGK workspace
+    /// with the current WAL ABI and typed stage inodes. Does not probe KVM
+    /// or validate a particular launch.
+    fn has_workspace_wal() -> bool;
     /// Resolve the platform firmware in an explicit directory, or next to the
     /// current executable when `None`. Returns a canonical absolute regular-file
     /// path. Missing firmware returns `NotFound`; no acquisition, compilation,
@@ -585,6 +589,11 @@ pub trait VmConfiguration: Sized {
     /// # Ok::<(), io::Error>(())
     /// ```
     fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
+    /// Like `on_exit`, but only invoke the hook for a normal vCPU shutdown
+    /// with an authenticated PID 1 exit report. Nonzero workload codes qualify.
+    /// Shares the single callback slot with `on_exit`; registration failure
+    /// leaves the existing callback intact. Unsupported on Windows.
+    fn on_reported_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
     /// Transfer the framed Ethernet stream and explicit guest-init options.
     /// Has network() ownership/nonblocking requirements; unavailable networking
     /// returns Unsupported, and no implicit TSI path is installed. Windows

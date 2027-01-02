@@ -33,6 +33,8 @@ use std::sync::Arc;
 
 /// Live controls for one Execution: network drivers and optional overlay mount.
 pub(crate) struct SessionDrivers {
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    workspace_receipt: std::sync::OnceLock<std::fs::File>,
     #[cfg(feature = "lsm-stage")]
     stage_history: Option<Arc<crate::StageHistory>>,
     workspace_overlay: Option<crate::GuestOverlay>,
@@ -76,6 +78,8 @@ impl SessionDrivers {
             None => (None, None),
         };
         let session = Self {
+            #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+            workspace_receipt: std::sync::OnceLock::new(),
             #[cfg(feature = "lsm-stage")]
             stage_history: preparation.stage_history.clone(),
             workspace_overlay: workspace_attachment(
@@ -226,6 +230,43 @@ impl SessionDrivers {
         )
     }
 
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn prepare_workspace_receipt(
+        &self,
+        temporary: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(record) = &self.execution_record.overlay else {
+            return Ok(None);
+        };
+        if record.generation != 0 || record.auto_discard || record.target == Path::new("/") {
+            return Ok(None);
+        }
+        // The private runner directory is gone before teardown; retain the original inode.
+        let path = temporary.join("workspace-storage");
+        let reader = std::fs::File::create_new(&path)?;
+        anyhow::ensure!(
+            self.workspace_receipt.set(reader).is_ok(),
+            "workspace already launched"
+        );
+        Ok(Some(path))
+    }
+
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    fn finish_workspace(&self) -> anyhow::Result<()> {
+        use crate::execution_inputs::ImageStorage;
+        if let Some(file) = self.workspace_receipt.get() {
+            match serde_json::from_reader(file)
+                .context("missing or invalid VM workspace receipt")?
+            {
+                ImageStorage::Native => {}
+                ImageStorage::WorkspaceWal(base) => {
+                    crate::executor::vm::workspace_wal::finish(&self.execution_record, base)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn teardown(
         mut self,
         allow_apply: bool,
@@ -244,6 +285,14 @@ impl SessionDrivers {
             errors.push(format!("shutdown OverlayNet proxy: {error:#}"));
         }
 
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        let workspace_error = self
+            .finish_workspace()
+            .err()
+            .map(|e| format!("finish VM workspace: {e:#}"));
+        #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
+        let workspace_error: Option<String> = None;
+        let mut workspace_confirmed = workspace_error.is_none();
         let mut overlay_unmounted = true;
         if let Some(mount) = self.overlay.take() {
             match mount.unmount() {
@@ -253,12 +302,16 @@ impl SessionDrivers {
                     errors.push(format!("unmount OverlayFS: {err:#}"));
                 }
             }
+        } else if let Some(error) = workspace_error {
+            errors.push(error);
         } else if let Some(record) = self.execution_record.overlay.as_mut()
             && let Err(err) = stage_overlay_record(record)
         {
+            workspace_confirmed = false;
             errors.push(format!("stage OverlayFS: {err:#}"));
         }
         if let Some(rec) = self.execution_record.overlay.as_mut()
+            && workspace_confirmed
             && !preserve_backing
             && let Err(err) = finalize_overlay(
                 rec,
@@ -299,6 +352,7 @@ impl SessionDrivers {
         }
         self.execution_record.finished_at_unix_ms = Some(crate::util::unix_now_ms());
         ExecutionTeardown {
+            workspace_confirmed,
             #[cfg(feature = "lsm-stage")]
             stage_history: self
                 .stage_history
@@ -385,6 +439,7 @@ fn finalize_overlay(
 }
 
 pub(crate) struct ExecutionTeardown {
+    workspace_confirmed: bool,
     #[cfg(feature = "lsm-stage")]
     stage_history: Option<Arc<crate::StageHistory>>,
     execution_record: ExecutionRecord,
@@ -456,6 +511,13 @@ impl ExecutionTeardown {
             },
             message: format!("{error:#}"),
         };
+        if !self.workspace_confirmed {
+            return Err(CompletionError {
+                phase: CompletionPhase::Receipt,
+                publication: CompletionPublication::Rejected,
+                message: "workspace publication unconfirmed; preserve the stage".into(),
+            });
+        }
         self.commit_state(result.state)
             .map_err(|error| failure(CompletionPhase::ExecutionProjection, error))?;
         super::completion::Completion::commit(self.execution_record(), result)
@@ -1790,6 +1852,64 @@ mod tests {
             assert!(!failure.retryable);
             assert!(failure.message.contains("7 bytes (limit 6)"));
         }
+    }
+
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::empty(b"")]
+    #[case::truncated(b"{")]
+    fn unconfirmed_vm_workspace_never_seals_or_applies(#[case] bytes: &[u8]) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("project");
+        let storage = dir.path().join("stage");
+        std::fs::create_dir(&target)?;
+        let mut spec = SessionSpec::process("unconfirmed", "test", "true");
+        let mut preparation = crate::PVisor::new()
+            .resolve_session(spec.clone())?
+            .preparation;
+        preparation.guest_workspace_overlay = true;
+        let id = pvisor_core::ExecutionId::new("unconfirmed-execution");
+        let mut session = super::prepare_local_execution(
+            &mut spec,
+            &preparation,
+            &storage,
+            &id,
+            None,
+            super::LocalNetwork::None,
+        )?;
+        let mut record = crate::runtime::overlay::new_stage_record(
+            "unconfirmed",
+            target.clone(),
+            storage.clone(),
+        );
+        record.auto_apply = true;
+        session.execution_record.overlay = Some(record);
+        let path = session.prepare_workspace_receipt(dir.path())?.unwrap();
+        std::fs::write(&path, bytes)?;
+        // Replacing the temporary path cannot override the pinned runner receipt.
+        std::fs::remove_file(&path)?;
+        std::fs::write(path, br#""Native""#)?;
+        let mut teardown = session.teardown(true, false);
+        assert!(
+            teardown
+                .error_message()
+                .unwrap()
+                .contains("workspace receipt")
+        );
+        let result = serde_json::from_value(serde_json::json!({
+            "run_id":spec.session_id, "execution_id":id, "state":"completed",
+            "started_at_unix_ms":teardown.execution_record().started_at_unix_ms,
+            "finished_at_unix_ms":pvisor_core::unix_now_ms(), "exit_code":0
+        }))?;
+        let err = teardown.complete(&result).unwrap_err();
+        assert_eq!(
+            err.publication,
+            pvisor_core::CompletionPublication::Rejected
+        );
+        assert!(!storage.join("completion.json").exists());
+        assert!(!storage.join("preimages/sealed-v1").exists());
+        assert!(std::fs::read_dir(target)?.next().is_none());
+        Ok(())
     }
 
     #[test]

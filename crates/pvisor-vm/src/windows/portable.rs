@@ -143,6 +143,9 @@ impl VmConfiguration for VmBuilder {
     fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
         self.inner.on_exit(hook)
     }
+    fn on_reported_exit(&mut self, _: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+        Err(unsupported("on_reported_exit"))
+    }
     fn network_with_options(
         &mut self,
         stream: impl Into<NetworkStream>,

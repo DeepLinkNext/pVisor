@@ -54,7 +54,7 @@ use crate::{
         vfs::{
             file_system::FileSystem,
             inode::{
-                Extension, FileOps, Inode, LookupObservation, Metadata, RenameMode,
+                Extension, FileOps, Inode, LookupObservation, Metadata, MknodType, RenameMode,
                 RevalidationPolicy, SymbolicLink, read_dir_to_end,
             },
             path::Dentry,
@@ -802,6 +802,20 @@ impl Inode for VirtioFsInode {
         fs.insert_inode_to_cache(&child);
 
         Ok(child)
+    }
+
+    fn mknod(
+        &self,
+        _: &Dentry,
+        name: &str,
+        mode: InodeMode,
+        kind: MknodType,
+    ) -> Result<Arc<dyn Inode>> {
+        // The seeded WAL upper is a VirtioFsInode, unlike directories created after boot.
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or_else(|| Error::new(Errno::ENOTDIR))?;
+        let node = super::wal_file::WalNode::special(kind, mode)?;
+        stage.lock().create_node(&fs, self.ino(), name, mode, node)
     }
 
     fn can_create_without_lookup(&self) -> bool {

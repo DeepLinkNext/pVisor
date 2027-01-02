@@ -8,7 +8,7 @@ description = "pVisor embeddable execution runtime and durable Session service"
 readme = "README.md"
 
 [features]
-default = []
+default = ["lsm-stage"]
 gateway = ["dep:pvisor-gateway"]
 lsm-stage = ["pvisor-overlay-core/lsm-stage"]
 

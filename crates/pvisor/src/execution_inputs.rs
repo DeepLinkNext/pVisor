@@ -3,6 +3,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Private generation boot receipt, independent of the writable stage directory.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ImageStorage {
+    Native,
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    WorkspaceWal(crate::StageRevision),
+}
+
 /// Runtime-prepared overlay geometry for a guest filesystem adapter.
 /// Borrowed from ExecutionContext; these paths do not grant ownership past the
 /// executor's `execute` future. The executor must stop all writers before returning.

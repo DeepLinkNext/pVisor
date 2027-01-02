@@ -611,6 +611,13 @@ fn stage_mode_supported(mode: u32) -> bool {
     mode & 0o4000 == 0 && (mode & 0o2000 == 0 || mode & libc::S_IFMT == libc::S_IFDIR)
 }
 
+#[cfg(feature = "lsm-stage")]
+pub(crate) fn stage_xattr_supported(name: &[u8], size: usize) -> bool {
+    wal_attrs::supported_file_xattr(name)
+        && std::str::from_utf8(name).is_ok()
+        && size <= wal_attrs::FILE_XATTR_MAX
+}
+
 /// Build a `PVIOCIM1` (or `PVSTGIM1` for endpoints and file xattrs) index for a fully authorized, typed
 /// Stage Pack. The caller must grant access to the entire namespace and keep
 /// backing storage immutable for the returned object's lifetime. Requires a
@@ -659,9 +666,7 @@ pub fn mapped_stage_pack(pack: crate::StagePack, scratch: &Path) -> Result<Mappe
             let mut encoded = Vec::new();
             for (name, value) in metadata.xattrs {
                 ensure!(
-                    wal_attrs::supported_file_xattr(&name)
-                        && std::str::from_utf8(&name).is_ok()
-                        && value.len() <= wal_attrs::FILE_XATTR_MAX,
+                    stage_xattr_supported(&name, value.len()),
                     "unsupported stage file xattr"
                 );
                 total += 4 + name.len() + value.len();
@@ -752,8 +757,19 @@ pub fn attach_writable_stage(
     minimum: crate::StageRevision,
     base: crate::StageRevision,
     scratch: &Path,
-    mut save: impl FnMut(crate::StageRevision) -> io::Result<()> + Send + 'static,
+    save: impl FnMut(crate::StageRevision) -> io::Result<()> + Send + 'static,
 ) -> Result<()> {
+    let (pack, commit) = writable_stage(directory, minimum, base, save)?;
+    attach_stage(vm, guest, pack, scratch, Some(commit))
+}
+
+#[cfg(feature = "lsm-stage")]
+pub(crate) fn writable_stage(
+    directory: &Path,
+    minimum: crate::StageRevision,
+    base: crate::StageRevision,
+    mut save: impl FnMut(crate::StageRevision) -> io::Result<()> + Send + 'static,
+) -> Result<(crate::StagePack, pvisor_vm::api::StageCommit)> {
     use pvisor_overlay_core::stage::lsm::{LsmStage, UpperEntry};
     use pvisor_vm::api::{StageContent, StageRequest};
     let mut store = LsmStage::open(directory, minimum)?;
@@ -829,7 +845,7 @@ pub fn attach_writable_stage(
         receipts.push(receipt);
         Ok(())
     });
-    attach_stage(vm, guest, pack, scratch, Some(commit))
+    Ok((pack, commit))
 }
 
 #[cfg(feature = "lsm-stage")]
@@ -857,13 +873,24 @@ fn attach_stage(
         source_file: false,
     });
     next.validate()?;
+    install_stage(vm, pack, scratch, commit)?;
+    *guest = next;
+    Ok(())
+}
+
+#[cfg(feature = "lsm-stage")]
+pub(crate) fn install_stage(
+    vm: &mut impl pvisor_vm::api::VmConfiguration,
+    pack: crate::StagePack,
+    scratch: &Path,
+    commit: Option<pvisor_vm::api::StageCommit>,
+) -> Result<()> {
     let MappedImage { index, objects, .. } = mapped_stage_pack(pack, scratch)?;
     vm.stage_filesystem(
         index,
         move |id, offset, size, sink| objects.read(id, offset, size, sink),
         commit,
     )?;
-    *guest = next;
     Ok(())
 }
 

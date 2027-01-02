@@ -95,6 +95,8 @@ pub(crate) mod ram {
 }
 
 pub(crate) mod runner {
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) const STAGE_BACKEND: &str = "PVISOR_STAGE_BACKEND";
     pub(crate) const RUNNER_SPEC_ENV: &str = "PVISOR_KRUN_RUNNER_SPEC";
     pub(crate) const NETWORK_FD_ENV: &str = "PVISOR_KRUN_NETWORK_FD";
     pub(crate) const CONTROL_FD_ENV: &str = "PVISOR_KRUN_CONTROL_FD";

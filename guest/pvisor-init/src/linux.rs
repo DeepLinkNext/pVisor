@@ -776,7 +776,12 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
             Some(&format!("size={},mode=1777", scratch.size_bytes)),
         )?;
     }
-    if let Some(target) = &config.workspace {
+    if let Some(target) = &config.workspace
+        && !config
+            .mounts
+            .iter()
+            .any(|m| m.tag == pvisor_init::api::WRITABLE_STAGE_TAG && m.target == *target)
+    {
         mount("pvisor-workspace", target, "virtiofs", 0)?;
     }
     if let Some(target) = &config.payloads_dir {
@@ -816,6 +821,8 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
         .workload_signals
         .then(control::workload_port)
         .transpose()?;
+    // Finish the workspace mount before starting helpers that may access it.
+    shares::install(&config, wal_root)?;
     if let Some(argv) = &config.agent {
         let program = argv
             .first()
@@ -828,9 +835,6 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
             .stderr(Stdio::null())
             .spawn()?;
     }
-    // Fatal guest setup finishes before any advisory process spawns: a
-    // failed mount must abort the launch without leaking sidecars.
-    shares::install(&config, wal_root)?;
     for (sidecar_index, sidecar) in config.sidecars.iter().enumerate() {
         // Advisory daemons: a spawn or log failure is reported on the
         // console and never aborts the workload. stderr (and stdout) append
@@ -1082,9 +1086,14 @@ pub fn main() {
             125
         }
     };
+    // A failed workspace barrier is not an authenticated workload exit, even
+    // when an earlier barrier already published a valid revision.
+    let workspace_wal = std::env::var("PVISOR_STAGE_WAL").as_deref() == Ok("1");
+    let mut synced = !workspace_wal || wal_root.is_some();
     if let Err(error) = sync_writeback_mounts(wal_root.is_some()) {
         eprintln!("guest writeback failed: {error}");
         code = 125;
+        synced = false;
     }
     unsafe { libc::sync() };
     if let Some(wal_root) = wal_root
@@ -1092,8 +1101,11 @@ pub fn main() {
     {
         eprintln!("root stage writeback failed: {error}");
         code = 125;
+        synced = false;
     }
-    if let Ok(token) = token {
+    if let Ok(token) = token
+        && (!workspace_wal || synced)
+    {
         let report = pvisor_init::api::GuestExitReport::report(&token, code).and_then(|bytes| {
             check(unsafe {
                 libc::ioctl(

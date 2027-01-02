@@ -4,6 +4,8 @@ pub(crate) mod launcher;
 mod supported;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod unsupported;
+#[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod workspace_wal;
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 pub use supported::{VmExecutor, run_internal_if_requested};
