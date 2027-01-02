@@ -3067,6 +3067,16 @@ private store directory, trusted global recovery floor, chosen pack receipt,
 private scratch and a synchronous durable receipt callback. The runner
 holds the exclusive store lease. Each successful barrier creates an immutable
 upper over the original base, not a mutation of the base or an Apply request.
+
+The writable view follows RNGK OverlayFS copy-up rules. Renaming a directory
+inherited from a revision, including a merged directory, can return `EXDEV`
+even within the same parent. A tool that permits non-atomic moves can copy
+the tree and then remove the source. A tool requiring atomic rename must
+not substitute that sequence. With `index=off`, modifying one inherited
+hard link can also split it from its aliases. Hard links created together
+in the current upper share writes; a later writable mount treats the saved
+revision as a new lower.
+
 Unmodified file contents reuse extents from the last acknowledged upper by
 object identity, including after rename. Replay reads earlier receipts for
 partial overwrites instead of writing a second copy of the data. Each barrier
