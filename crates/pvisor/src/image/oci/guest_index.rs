@@ -1162,7 +1162,6 @@ mod tests {
     #[test]
     fn stage_mount_projects_only_visible_delta_objects_and_keeps_launch_atomic() -> Result<()> {
         use pvisor_overlay_core::{OverlayCore, stage::lsm::LsmStage};
-        use pvisor_vm::api::{VmBuilder, VmConfig, VmConfiguration};
         let owner = tempfile::tempdir()?;
         let root = owner.path();
         let lower = root.join("lower");
@@ -1206,7 +1205,7 @@ mod tests {
             cwd: "/".into(),
             ..Default::default()
         };
-        let mut vm = VmBuilder::from_config(VmConfig::default())?;
+        let mut vm = crate::executor::vm::launcher::test_builder();
         assert!(attach_stage_pack(&mut vm, &mut guest, pack()?, root).is_err());
         assert!(guest.mounts.is_empty());
         Ok(())

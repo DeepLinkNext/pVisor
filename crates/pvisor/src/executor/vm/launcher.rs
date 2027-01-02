@@ -197,7 +197,7 @@ pub(crate) struct Machine {
 }
 
 #[cfg(test)]
-pub(super) fn test_builder() -> impl VmConfiguration {
+pub(crate) fn test_builder() -> impl VmConfiguration {
     VmBuilder::new(1, 128).unwrap()
 }
 
