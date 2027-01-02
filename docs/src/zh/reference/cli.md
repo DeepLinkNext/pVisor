@@ -841,6 +841,92 @@ Apply 成功不会自动运行测试，项目结果须单独验证。
 已导出和已写回的文件不受影响。若丢弃成功但名称释放失败，先用 `pvisor ps -a --no-trunc`
 核对，再按 ID 重试普通 `rm`。此快捷方式不删除镜像容器。
 
+## 从已保存的工作区恢复文件 {#workspace-versions}
+
+在 Linux x86-64 RNGK 上，暂存 bind 使用容器名，配置文件启动的 VM 使用 stage 路径。
+`status` 和 `review` 显示实际记录的存储后端。`history` 列出已确认的 WAL + LSM 版本，
+或说明使用 Native 暂存的原因。多个暂存 bind 用 `history NAME --mount /work` 选定挂载。
+没有版本目录的旧 stage 无法提供历史版本。
+
+`pvisor doctor --workspace .` 显示文件数量、逻辑大小和最多五个占用较大的顶层路径。
+扫描不完整时，统计仅为下限。退出码 1 表示源目录检查失败。使用单个 OCI `:stage`
+挂载时，添加 `run --versioned` 可禁止启动工作负载前回退到普通暂存。镜像和 VM 仍须符合条件。
+
+容器运行期间，先等待工具操作完成并暂停其他写入者。独立的 Guest Exec 在报告退出前同步。
+长期运行的 Agent 可以在 Guest 内执行 `/dev/pvisor-save tested` 请求 `edit@guest-tested`，
+也可以从宿主使用以下命令。`guest-` 前缀保留给 Guest 请求，名称不证明测试通过。
+已绑定的名称不能指向其他版本。
+
+```bash
+pvisor history pin edit stable
+pvisor status edit
+pvisor history edit
+pvisor review edit@stable --diff
+```
+
+`history pin edit stable` 在运行时先发布再固定，停止后选择最近的版本。
+`pvisor history pin edit@2 tested` 和 `history pin edit@latest tested` 只固定已有版本，不触发同步。
+要保留 Guest 命名的版本，可用 `pvisor history pin edit@guest-tested verified`。
+Guest 名称本身是临时的。容器名为 `pin` 或 `unpin` 时请使用完整 ID。
+运行中仅显示已确认发布的版本。退出后读取历史需要完成凭据。
+Inspect、导出和写回仍然要求来源已停止。
+
+`v1` 是导入时的项目。后续版本代表不同的已保存状态，**并非每次写入都会保存**。
+版本号仅在本次执行内有效。先查看列表；如果存在 `v2` 且该版本中有 `app.txt`：
+
+```bash
+pvisor history edit
+pvisor review edit@2 --diff
+pvisor review edit@1..2 --diff
+pvisor inspect --files edit@2 -- cat app.txt
+pvisor export edit@2 --path app.txt --output ./recovered
+```
+
+`edit@2`、`edit@v2` 和 `edit --at v2` 选择同一版本。`@initial` 和 `@latest`
+分别选择初始版本和最后保存的版本。任务也可用 `last@2` 或 `./stage@2`。
+若同名路径实际存在，请用无歧义的来源和 `--at`。单版本 `review` 默认与原始项目比较，
+包括从父任务继承的修改。即使子任务只执行测试，`review retry@1` 也可能显示修改。
+要查看子任务自己产生的变化，请用 `review retry@initial..latest`。
+显式范围和 `--from`/`--to` 比较指定的两个端点。只读查看需要 Linux FUSE，且整个版本不能包含符号链接
+或特殊文件。导出将选中的普通文件复制到 `recovered/files/`，包括未修改的文件，
+并在 `manifest.json` 记录版本。`--all` 配合 `--at` 选择整个已保存项目。
+选中符号链接或特殊文件时拒绝导出。输出目录必须是项目和 stage 之外的新目录。
+
+这些操作不恢复进程，也不写回项目。查询写回批次用 `history edit --applied` 或 `review edit --history`。
+普通 Review 会将此前通过历史版本写回、经核对仍与当前提案一致的路径和待处理修改分开显示。
+这不会更改暂存区、重设项目基线或绕过 Apply 冲突检查。`history edit --pinned` 只推荐固定名称对应的命令。
+Drop 保留固定版本，并列出删除任务前需要解除的名称。
+在接受当前提案之前，可先用 `pvisor apply edit@stable --all --dry-run --diff` 预览历史版本，
+再使用输出的审批命令或 `pvisor apply edit@stable --interactive`。历史 Apply 检查原始项目冲突，
+保留当前提案，不支持 `--rootfs` 或版本范围。
+部分 Apply 不改变已保存的版本。**全部 Apply 和 Drop 清理未固定的版本**，
+宿主固定的版本及比较基线仍可按原版本号读取。用 `pvisor history edit --pinned` 查看固定版本，
+用 `pvisor history unpin edit@stable` 解除名称绑定。清理后解除最后一个固定名称会释放保留的归档。
+重启或删除容器前需先解除全部固定。更新固定版本会复制所选视图和基线，请预留额外磁盘空间。
+自动化调用可对同一来源使用 `history --json` 和 `review --at v2 --json`。
+
+### 从已保存的 OCI 工作区继续执行 {#version-exec}
+
+对于正在运行或已停止、仅有一个 WAL `:stage` 挂载的独立镜像容器，在**接受当前提案之前**运行新命令。
+例如，假设项目中有 `/work/test.sh`：
+
+```bash
+pvisor exec --name retry edit@2 /bin/sh /work/test.sh
+pvisor history retry
+pvisor review retry --diff
+pvisor apply retry --all --dry-run
+```
+
+`exec edit` 要求容器正在运行，而 `exec edit@2` 创建新的离线 VM。
+省略 `--name` 时自动命名并输出到 stderr。交互式 shell 可用 `-it`。
+子任务使用已固定的镜像、用户和工作目录，不恢复进程、根文件系统改动、网络连接或父任务的环境变量覆盖。
+暂不支持额外挂载、Compose、配置文件启动的 VM 任务或 exec 参数覆盖。
+不要通过 `inspect --files` 执行不可信脚本，它在宿主机上运行命令。
+
+子任务独立保存所选文件状态作为自己的 `v1`。Review 和 Apply 仍将完整提案与原始项目比较，
+目标不是导出目录。删除父任务不影响子任务文件。子任务不能原地重启；要继续开发，
+请使用 `exec retry@latest` 执行新命令。原项目发生变化时，Apply 可能因冲突而被阻止。
+
 <span id="session"></span>
 
 ## 任务检查点管理 {#task-checkpoints}

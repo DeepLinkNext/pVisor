@@ -130,6 +130,20 @@ pVisor imports the project into an LSM snapshot and journals guest writes.
 Pause host edits during import. Use `PVISOR_STAGE_BACKEND=native` for a live
 lower directory or `PVISOR_GUEST_KERNEL=linux` for the Linux guest.
 
+Before accepting or discarding changes, run `pvisor history NAME` to see
+[saved workspace versions](docs/src/en/reference/cli.md#workspace-versions).
+Check the project with `pvisor doctor --workspace .`. For a single OCI `:stage`
+bind, add `run --versioned` to refuse fallback. Pause writers and use
+`pvisor history pin NAME tested` from the host to publish and retain a version.
+Use `pvisor history pin NAME@3 tested` instead to pin an existing version. Review
+`NAME@tested` or start a fresh offline VM with `pvisor exec NAME@tested COMMAND`
+while the agent continues. After confirmed exit, preview that version with
+`pvisor apply NAME@tested --all --dry-run --diff`. Use `pvisor history NAME --applied`
+for writeback records.
+These are confirmed filesystem states, not every edit. Host pins survive
+full apply and drop. List them with `pvisor history NAME --pinned` and release
+them with `pvisor history unpin NAME@tested` before removing the container.
+
 On Apple Silicon, [stage the current directory in an offline image VM](docs/src/en/start/first-run.md#macos-stage). Choose a `--workspace-stage` directory outside the project and pass that path to `review`, `apply -i` and `drop -i`.
 
 <a id="linux-preview-host-tools-and-staged-container-binds"></a>
