@@ -113,6 +113,11 @@ fn guest_upper_barriers_pin_original_base_and_reuse_unchanged_bytes() -> io::Res
     assert_eq!(store.read(third, name)?.unwrap(), b"base");
     assert_eq!(store.read(masked, name)?, None);
     assert_eq!(store.read(base, name)?.unwrap(), b"base");
+    drop(store);
+    // Reused payloads must be checked again on the next exclusive open,
+    // including those hidden by later whiteouts.
+    fs::write(root.path().join("workspace/1.seg"), b"baseFAIL")?;
+    assert!(LsmStage::open(root.path(), masked).is_err());
     Ok(())
 }
 

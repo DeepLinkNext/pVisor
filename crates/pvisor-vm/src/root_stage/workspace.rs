@@ -171,10 +171,6 @@ impl Workspace {
                 .flatten()
                 .map(|(k, v)| 4 + k.len() + v.len())
                 .sum::<usize>();
-            self.remaining = self
-                .remaining
-                .checked_sub(512 + path.as_os_str().len() + node.size() + attrs)
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSPC))?;
             // An inode moved through work/ may have skipped a publication.
             if node
                 .extent
@@ -183,6 +179,15 @@ impl Workspace {
             {
                 node.materialize(&mut self.publish, node.size())?;
             }
+            // Reused extents publish only a source path, not another payload.
+            let content = node
+                .extent
+                .as_ref()
+                .map_or(node.data.len(), |e| e.path.as_os_str().len());
+            self.remaining = self
+                .remaining
+                .checked_sub(512 + path.as_os_str().len() + content + attrs)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSPC))?;
         }
         let entries: Vec<_> = names
             .into_iter()
@@ -539,7 +544,11 @@ mod tests {
             Operation::Resize { object: 3, size: 2 },
             Operation::Resize { object: 3, size: 4 },
         ])?;
-        assert_eq!(stage.workspace.as_ref().unwrap().lock().unwrap().barrier, 5);
+        let state = stage.workspace.as_ref().unwrap().lock().unwrap();
+        assert_eq!(state.barrier, 5);
+        // Five root/file pairs, three inline writes, two references and one xattr.
+        let expected = 5 * (2 * 512 + 1) + 3 * 4 + 2 + 4 + b"user.binary".len() + 2;
+        assert_eq!(MAX_PUBLICATION_BYTES - state.remaining, expected);
         Ok(())
     }
 

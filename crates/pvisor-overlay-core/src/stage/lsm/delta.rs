@@ -296,7 +296,12 @@ impl LsmStage {
         Ok(merged)
     }
 
-    pub(super) fn verify_delta(&self, commit: &Commit, pack: &Pack) -> io::Result<()> {
+    pub(super) fn verify_delta(
+        &self,
+        commit: &Commit,
+        pack: &Pack,
+        verified: &mut std::collections::BTreeSet<(u64, u64, [u8; 32])>,
+    ) -> io::Result<()> {
         let base = self.revision(commit.parent)?;
         if pack.base != Some(base) {
             return Err(invalid("delta pack base mismatch"));
@@ -309,7 +314,16 @@ impl LsmStage {
             return Err(invalid("delta differs from source"));
         }
         for extent in delta.entries.values() {
-            self.storage.read(extent)?;
+            // Only reuse payload verification within this exclusive open. Each
+            // row's metadata was independently validated by Extent::decode.
+            let key = (extent.offset, extent.length, extent.digest);
+            if !verified.contains(&key) {
+                self.storage.read(extent)?;
+                if verified.len() == super::MAX_EDITS {
+                    verified.clear();
+                }
+                verified.insert(key);
+            }
         }
         Ok(())
     }

@@ -265,6 +265,7 @@ impl LsmStage {
             poisoned: false,
         };
         let starts = store.storage.starts()?;
+        let mut verified = std::collections::BTreeSet::new();
         for &start in &starts {
             if store.latest().number.checked_add(1) != Some(start) {
                 return Err(invalid("missing or overlapping WAL segment"));
@@ -290,7 +291,7 @@ impl LsmStage {
                     }
                     Kind::Delta(digest) => {
                         let pack = store.storage.load_pack(digest)?;
-                        store.verify_delta(&commit, &pack)?;
+                        store.verify_delta(&commit, &pack, &mut verified)?;
                         store.index.attach(branch, pack);
                     }
                     _ => {}
