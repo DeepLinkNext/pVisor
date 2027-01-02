@@ -93,6 +93,11 @@ pub(super) fn register(s: &mut Suite) {
     s.contract("vfs/rename/open-alias", Scope::Portable, open_alias);
     s.contract("vfs/rename/shared-mapping", Scope::Portable, shared_mapping);
     s.contract("vfs/rename/moved-dirfd", Scope::Portable, moved_dirfd);
+    s.contract(
+        "vfs/rename/replaced-directory",
+        Scope::Portable,
+        replaced_directory,
+    );
     for (name, src, dst, errno) in [
         ("file-over-dir", "file", "empty", libc::EISDIR),
         ("dir-over-file", "empty", "file", libc::ENOTDIR),
@@ -213,6 +218,23 @@ fn moved_dirfd() -> Result<()> {
     }
     ensure!(!moved.join("child").try_exists()?);
     ensure!(fs::read(original.join("child"))? == b"replacement");
+    Ok(())
+}
+
+fn replaced_directory() -> Result<()> {
+    let dir = tempfile::tempdir_in("/work")?;
+    let source = dir.path().join("a/src");
+    let destination = dir.path().join("b/dst");
+    fs::create_dir_all(&source)?;
+    fs::create_dir_all(&destination)?;
+    let old = File::open(&destination)?;
+    fs::rename(&source, &destination)?;
+    ensure!(old.metadata()?.nlink() == 0);
+    // SAFETY: old owns the descriptor and the name is a static C string.
+    let result = unsafe { rc(libc::mkdirat(old.as_raw_fd(), c"new".as_ptr(), 0o700).into()) };
+    ensure!(result == -i64::from(libc::ENOENT), "mkdirat={result}");
+    ensure!(!destination.join("new").try_exists()?);
+    fs::create_dir(destination.join("new"))?;
     Ok(())
 }
 

@@ -948,7 +948,11 @@ impl WalStage {
             .writer
             .view()
             .lookup(directory, name.as_bytes())
-            .map_err(|_| Error::new(Errno::EINVAL))?
+            .map_err(|error| match error {
+                // An open directory can outlive its last name after rmdir or rename.
+                NamespaceError::UnknownDirectory => Error::new(Errno::ENOENT),
+                _ => Error::new(Errno::EINVAL),
+            })?
             .ok_or_else(|| Error::new(Errno::ENOENT))?;
         Ok(self.objects[&object].clone())
     }
