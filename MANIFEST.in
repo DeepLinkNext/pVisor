@@ -1,4 +1,5 @@
 include Cargo.toml Cargo.lock rust-toolchain.toml mise.toml mise.lock uv.lock .cargo/config.toml NOTICE LICENSE
+include python/README.md
 include tasks/*.toml
 recursive-include apps *
 include plugins/package.json plugins/*.mjs

@@ -81,7 +81,7 @@ def homebrew_formula(version: str, repository: str, archives: dict[str, Path]) -
     links = ", ".join(f'libexec/"{name}"' for name in BINARIES)
     return f'''# Generated from the verified release wheels; do not edit checksums by hand.
 class Pvisor < Formula
-  desc "Sandbox for coding agents with staged, reviewable file changes"
+  desc "Agent-friendly sandbox and container runtime with VM isolation"
   homepage "https://deeplinknext.github.io/pVisor/"
   version "{version}"
   license "Apache-2.0"
