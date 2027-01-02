@@ -166,7 +166,7 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            "a21a2a4df17f4daa1695dbb99e5e28eb73d78573db9d78ac7a45904ba6b6611c",
+            "f687a1fa77b801845c60f13454063d8e25da486488ff71756e10c7b7c808ae20",
         ),
         (
             "spawn",

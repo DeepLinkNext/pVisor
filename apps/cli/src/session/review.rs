@@ -14,7 +14,64 @@ const DEFAULT_DIFF_FILE_BYTES: u64 = 1024 * 1024;
 const REVIEW_PATH_LIMIT: usize = 200;
 const SUMMARY_PATH_LIMIT: usize = 8;
 
-#[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+pub(crate) struct HistoryArgs {
+    #[command(subcommand)]
+    pub action: Option<HistoryAction>,
+    /// List only versions retained by host pins.
+    #[arg(long, conflicts_with = "applied")]
+    pinned: bool,
+    /// Show writeback batches instead of saved file versions.
+    #[arg(long)]
+    applied: bool,
+    /// Container name/ID, task ID, stage path or last.
+    #[arg(required = true)]
+    selector: Option<PathBuf>,
+    /// Select the staged bind at this guest path.
+    #[arg(long)]
+    mount: Option<PathBuf>,
+    #[arg(long = "store", short = 'o', default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
+    output_dir: PathBuf,
+    /// Emit the ordered version list and retention policy as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum HistoryAction {
+    /// Retain SOURCE@VERSION through apply and drop. Bare SOURCE publishes first if running.
+    ///
+    /// Pause writers until return. @latest selects the last publication without syncing.
+    Pin {
+        /// Task name, ID or stage path, optionally followed by @VERSION.
+        source: PathBuf,
+        /// Host name for the retained view (guest- is reserved).
+        name: String,
+    },
+    /// Release a host pin by SOURCE@NAME. The last pin releases the retained archive.
+    Unpin {
+        /// Task name, ID or stage path followed by @NAME.
+        source: PathBuf,
+    },
+}
+
+impl From<HistoryArgs> for ReviewArgs {
+    fn from(args: HistoryArgs) -> Self {
+        Self {
+            selector: args.selector,
+            pinned: args.pinned,
+            mount: args.mount,
+            output_dir: args.output_dir,
+            json: args.json,
+            versions: !args.applied,
+            history: args.applied,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewArgs {
     #[arg(long, hide = true)]
@@ -39,7 +96,22 @@ pub(crate) struct ReviewArgs {
     /// Review the staged files saved in this workspace checkpoint.
     #[arg(long)]
     pub checkpoint: Option<String>,
-    /// Inspect recorded writeback batches and affected paths without retrying a write.
+    #[arg(skip)]
+    #[serde(default)]
+    pub versions: bool,
+    #[arg(skip)]
+    #[serde(default)]
+    pub pinned: bool,
+    /// Compare a saved workspace version with the original project, including inherited edits.
+    #[arg(long, conflicts_with_all = ["from", "to", "history", "checkpoint", "details"])]
+    pub at: Option<String>,
+    /// Compare two saved versions, starting here.
+    #[arg(long, requires = "to", conflicts_with_all = ["history", "checkpoint", "details"])]
+    pub from: Option<String>,
+    /// End the comparison at this saved version.
+    #[arg(long, requires = "from")]
+    pub to: Option<String>,
+    /// Inspect recorded writeback batches (same as pvisor history SOURCE --applied).
     #[arg(long, conflicts_with_all = ["checkpoint", "diff"])]
     #[serde(default)]
     pub history: bool,
@@ -73,6 +145,12 @@ pub(crate) fn review(
         args.mount.is_none(),
         "review source must be pinned before dispatch"
     );
+    if args.versions || args.at.is_some() || args.from.is_some() || args.to.is_some() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return versions(context, args);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        anyhow::bail!("workspace versions require Linux x86-64 RNGK");
+    }
     let session = pvisor::session_service::SessionSelection {
         selector: args.selector,
         storage: args.output_dir,
@@ -86,7 +164,10 @@ pub(crate) fn review(
         }
         println!(
             "Writeback history for {} (paths relative to {:?})",
-            history.session_id, history.target
+            args.container
+                .as_ref()
+                .map_or(history.session_id.as_str(), |c| &c.argument),
+            history.target
         );
         println!(
             "Stage: {:?}; {} committed, {} pending",
@@ -98,10 +179,11 @@ pub(crate) fn review(
                 ApplyRecordState::TargetApplied => "target writes recorded; finalization pending",
                 ApplyRecordState::Committed => "committed; verify current files separately",
             };
-            println!(
-                "Batch {:?} (generation {}): {meaning}",
-                batch.apply_id, batch.generation
-            );
+            let version = batch
+                .workspace_version
+                .as_deref()
+                .map_or(String::new(), |v| format!(" from {v}"));
+            println!("Batch {:?}{version}: {meaning}", batch.apply_id);
             for change in batch.changes {
                 println!("  {:?} {:?}", change.kind, change.relative_path());
             }
@@ -160,7 +242,7 @@ pub(crate) fn review(
     };
     let (record, bundle, context) = response.view();
     let reviewed = context.review_id.as_deref();
-    let handoff = Handoff::new(record, bundle);
+    let handoff = Handoff::new(record, bundle, &context.satisfied);
     if args.json {
         let mut result = serde_json::to_value(bundle)?;
         result["handoff"] = serde_json::to_value(&handoff)?;
@@ -172,18 +254,25 @@ pub(crate) fn review(
     let named = args.container.as_ref().filter(|_| {
         !args.details && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
     });
+    let source = args
+        .container
+        .as_ref()
+        .map(|c| c.argument.clone())
+        .unwrap_or_else(|| crate::terminal::shell::quote_path(&record.stage_dir()));
     if !args.no_hints {
         println!(
             "pVisor review — {}",
-            named.map_or(bundle.execution.session_id.as_str(), |hint| hint
-                .argument
-                .as_str())
+            args.container
+                .as_ref()
+                .map_or(bundle.execution.session_id.as_str(), |hint| hint
+                    .argument
+                    .as_str())
         );
     }
     if context.file_view == "target_unavailable" {
         println!(
             "REVIEW INCOMPLETE: original target or comparison layer unavailable or replaced. No reliable diff. Preserve the stage and verify the original workspace before proceeding.\nCheck history: pvisor review {} --history",
-            crate::terminal::shell::quote_path(&record.stage_dir())
+            source
         );
     }
     if matches!(
@@ -198,10 +287,7 @@ pub(crate) fn review(
                 "unreadable ledger"
             }
         );
-        println!(
-            "Check history: pvisor review {} --history",
-            crate::terminal::shell::quote_path(&record.stage_dir())
-        );
+        println!("Check history: pvisor review {source} --history");
     }
     println!(
         "outcome: {:?} (exit {})",
@@ -221,10 +307,19 @@ pub(crate) fn review(
     } else if let Some(checkpoint) = &context.checkpoint_id {
         println!("file view: checkpoint {checkpoint} (not the current stage)");
     } else if let Some(overlay) = &record.overlay {
-        println!(
-            "file view: {:?}, generation {}",
-            overlay.state, overlay.generation
-        );
+        if args.details {
+            println!(
+                "file view: {:?}, generation {}",
+                overlay.state, overlay.generation
+            );
+        } else {
+            println!("file view: {:?}", overlay.state);
+        }
+        if !args.no_hints
+            && let Some(storage) = &context.storage
+        {
+            print_storage(storage, &source);
+        }
         if args.details && overlay.state == OverlayState::Staged {
             println!(
                 "Pending changes below reflect the current stage, not the original execution."
@@ -705,6 +800,8 @@ struct Handoff<'a> {
     project_prefix: Option<PathBuf>,
     classification_available: bool,
     project_changes: Vec<&'a ChangeEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    satisfied_project_changes: Vec<&'a ChangeEntry>,
     environment_changes: Vec<&'a ChangeEntry>,
     unclassified_changes: Vec<&'a ChangeEntry>,
     unsupported_project_changes: Vec<&'a ChangeEntry>,
@@ -734,13 +831,18 @@ fn lexical_absolute(path: &Path) -> bool {
 }
 
 impl<'a> Handoff<'a> {
-    fn new(record: &ExecutionRecord, bundle: &'a ExecutionBundle) -> Self {
+    fn new(
+        record: &ExecutionRecord,
+        bundle: &'a ExecutionBundle,
+        satisfied: &std::collections::BTreeSet<PathBuf>,
+    ) -> Self {
         let mut result = Self {
             schema_version: 1,
             project_root: record.workspace.clone(),
             project_prefix: None,
             classification_available: false,
             project_changes: Vec::new(),
+            satisfied_project_changes: Vec::new(),
             environment_changes: Vec::new(),
             unclassified_changes: Vec::new(),
             unsupported_project_changes: Vec::new(),
@@ -798,7 +900,11 @@ impl<'a> Handoff<'a> {
                 if path.starts_with(prefix)
                     && !controls.iter().any(|control| absolute.starts_with(control))
                 {
-                    result.project_changes.push(change);
+                    if satisfied.contains(&path) {
+                        result.satisfied_project_changes.push(change);
+                    } else {
+                        result.project_changes.push(change);
+                    }
                 } else {
                     result.environment_changes.push(change);
                 }
@@ -866,6 +972,19 @@ fn print_project_results(handoff: &Handoff<'_>, details: bool) {
     ) {
         println!("  project root: {}", display_path(root));
         let count = handoff.project_changes.len();
+        if !handoff.satisfied_project_changes.is_empty() {
+            println!(
+                "  {count} pending; {} already satisfied on host (previous writeback)",
+                handoff.satisfied_project_changes.len()
+            );
+            for change in handoff.satisfied_project_changes.iter().take(if details {
+                usize::MAX
+            } else {
+                SUMMARY_PATH_LIMIT
+            }) {
+                println!("  Satisfied {}", display_path(&change.relative_path()));
+            }
+        }
         println!(
             "  {count} project {}; {} environment; {} unclassified",
             if count == 1 { "change" } else { "changes" },
@@ -963,19 +1082,27 @@ pub(crate) fn discard_preview(
         "Cannot confirm discard ({}). Nothing discarded. Inspect: pvisor review {stage} --details",
         view.unavailable_reason.unwrap_or("review unavailable")
     ))?;
-    let handoff = Handoff::new(record, bundle);
+    let handoff = Handoff::new(record, bundle, &view.satisfied);
     anyhow::ensure!(
         handoff.classification_available && handoff.unclassified_changes.is_empty(),
         "Cannot confirm the full discard scope. Nothing discarded. Inspect: pvisor review {stage} --details"
     );
     anyhow::ensure!(
-        !handoff.project_changes.is_empty() || !handoff.environment_changes.is_empty(),
+        !handoff.project_changes.is_empty()
+            || !handoff.satisfied_project_changes.is_empty()
+            || !handoff.environment_changes.is_empty(),
         "No remaining changes to discard. Check pvisor ps -a before removing a stopped container."
     );
     println!(
         "Discard preview — {} ({:?})",
-        record.session_id, bundle.execution.state
+        args.container
+            .as_ref()
+            .map_or(record.session_id.as_str(), |c| c.argument.as_str()),
+        bundle.execution.state
     );
+    if !view.pins.is_empty() {
+        println!("Drop preserves host pins: {}", view.pins.join(", "));
+    }
     if handoff.partial_results {
         println!("Warning: this task may have left partial results.");
     }
@@ -1023,6 +1150,331 @@ fn print_environment_changes(handoff: &Handoff<'_>) {
         "  non-root project export available (provisional): {}",
         handoff.non_root_export_available
     );
+}
+
+pub(super) fn print_storage(storage: &pvisor::session_service::WorkspaceStorage, source: &str) {
+    if let Some(reason) = &storage.reason {
+        println!("Workspace: Native; no saved versions ({reason})");
+    } else {
+        println!("Workspace: saved versions {}", storage.retention);
+        if storage.available {
+            println!("  pvisor history {source}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn print_version_exec(record: &ExecutionRecord, source: &str, version: &str) {
+    if !record
+        .orchestration
+        .contains_key("pvisor.docker_staged_bind")
+    {
+        println!("Historical exec unavailable: no pinned OCI image binding");
+        return;
+    }
+    match pvisor::docker::Store::discover().and_then(|store| store.version_parent(record)) {
+        Ok(_) => {
+            println!(
+                "Historical exec: fresh offline VM; workspace only, not rootfs edits or processes"
+            );
+            println!("  pvisor exec -it {source}@{version} /bin/sh");
+        }
+        Err(error) => println!("Historical exec unavailable: {error}"),
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn change_pin(_: HistoryAction) -> anyhow::Result<()> {
+    anyhow::bail!("workspace pins require Linux x86-64 RNGK")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn change_pin(action: HistoryAction) -> anyhow::Result<()> {
+    use super::stage_source::{self, MountHint};
+    use pvisor::session_service::{
+        ServiceContext, SessionSelection, SessionService, WorkspaceStorage,
+    };
+    let storage = pvisor::default_session_home();
+    let (source, name) = match action {
+        HistoryAction::Pin { source, name } => (source, Some(name)),
+        HistoryAction::Unpin { source } => (source, None),
+    };
+    let (source, version) = match stage_source::split_version(&source)? {
+        Some((path, id)) => (path, Some(id)),
+        None => (source, None),
+    };
+    let label = crate::terminal::shell::quote_path(&source);
+    let release = name.is_none();
+    let name = name
+        .as_deref()
+        .or(version.as_deref())
+        .context("use history unpin SOURCE@NAME")?;
+    anyhow::ensure!(
+        WorkspaceStorage::valid_name(name) && !name.starts_with("guest-"),
+        "use a non-reserved host name starting with a letter, up to 64 ASCII letters, digits, '-' or '_'"
+    );
+    if let Some(instance) = stage_source::image(&source, &storage)?
+        && instance.state == "running"
+    {
+        pvisor::docker::Store::discover()?.change_live_pin(
+            &instance,
+            version.as_deref(),
+            name,
+            release,
+        )?;
+    } else {
+        let selected = stage_source::resolve(
+            Some(&source),
+            &storage,
+            None,
+            MountHint::Unsupported("history pin"),
+        )?;
+        let target = (&selected.record).into();
+        let history = SessionService::workspace_versions(
+            &ServiceContext {
+                expected_target: Some(&target),
+                ..Default::default()
+            },
+            &SessionSelection {
+                selector: Some(selected.record.stage_dir()),
+                storage,
+            },
+        )?;
+        history.change_pin(
+            (!release).then_some(version.as_deref().unwrap_or("latest")),
+            name,
+        )?;
+    }
+    println!(
+        "{} {label}@{name}",
+        if release { "Unpinned" } else { "Pinned" }
+    );
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn live_versions(args: &ReviewArgs) -> anyhow::Result<bool> {
+    if !args.versions && args.at.is_none() && args.from.is_none() {
+        return Ok(false);
+    }
+    let Some(selector) = &args.selector else {
+        return Ok(false);
+    };
+    let Some(instance) = super::stage_source::image(selector, &args.output_dir)? else {
+        return Ok(false);
+    };
+    if instance.state != "running" {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        args.mount.as_ref().is_none_or(|path| instance
+            .config
+            .mounts
+            .iter()
+            .any(|m| m.staged && m.target == *path)),
+        "unknown workspace mount"
+    );
+    let history = pvisor::docker::Store::discover()?.live_versions(&instance)?;
+    render_versions(args, &history, crate::terminal::shell::quote_path(selector))?;
+    Ok(true)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn versions(
+    context: &pvisor::session_service::ServiceContext<'_>,
+    args: ReviewArgs,
+) -> anyhow::Result<()> {
+    use pvisor::session_service::{SessionSelection, SessionService};
+    let history = SessionService::workspace_versions(
+        context,
+        &SessionSelection {
+            selector: args.selector.clone(),
+            storage: args.output_dir.clone(),
+        },
+    )?;
+    let source = args
+        .container
+        .as_ref()
+        .map(|c| c.argument.clone())
+        .unwrap_or_else(|| crate::terminal::shell::quote_path(&history.record().stage_dir()));
+    render_versions(&args, &history, source)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn render_versions(
+    args: &ReviewArgs,
+    history: &pvisor::session_service::WorkspaceVersions,
+    source: String,
+) -> anyhow::Result<()> {
+    let record = history.record();
+    let mut response = serde_json::json!({
+        "schema_version": 1, "session_id":record.session_id, "execution_id":record.execution_id,
+        "storage": history.storage(), "live": history.is_live(),
+    });
+    if let Some(origin) = record.orchestration.get("pvisor.workspace_origin") {
+        response["origin"] = origin.clone();
+    }
+    if args.versions {
+        let entries: Vec<_> = history
+            .entries()
+            .iter()
+            .filter(|e| !args.pinned || !e.pins.is_empty())
+            .collect();
+        if args.json {
+            response["versions"] = serde_json::to_value(&entries)?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+            return Ok(());
+        }
+        println!("Workspace versions for {source}");
+        if let Some(origin) = response.get("origin") {
+            println!(
+                "Started from {}@{}",
+                origin["name"]
+                    .as_str()
+                    .or_else(|| origin["container"].as_str())
+                    .unwrap_or("?"),
+                origin["version"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .trim_start_matches('v')
+            );
+        }
+        if let Some(reason) = &history.storage().reason {
+            println!("Native: {reason}. No saved versions.");
+            return Ok(());
+        }
+        println!(
+            "{} versions: {}; {}",
+            if args.pinned { "Pinned" } else { "Saved" },
+            entries.len(),
+            history.storage().retention
+        );
+        if entries.is_empty() {
+            return Ok(());
+        }
+        println!(
+            "VERSION             NAME                  SAVED (UTC)               CHANGED PATHS  RETENTION"
+        );
+        for entry in entries.iter().rev() {
+            let label = match (
+                entry.id == "v1",
+                !history.is_live()
+                    && !history.retained_only()
+                    && history.entries().last().is_some_and(|v| v.id == entry.id),
+            ) {
+                (true, true) => "initial / final",
+                (true, false) => "initial",
+                (false, true) => "final",
+                _ => "saved",
+            };
+            let time = entry
+                .committed_at_unix_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map_or_else(|| "-".into(), |t| t.format("%F %T%.3f").to_string());
+            let version = format!("{source}@{}", &entry.id[1..]);
+            let names = if args.pinned {
+                &entry.pins
+            } else {
+                &entry.names
+            }
+            .join(", ");
+            let retention = if !entry.pins.is_empty() {
+                "Pinned"
+            } else if history.retained_only() {
+                "Baseline"
+            } else {
+                "Temporary"
+            };
+            println!(
+                "{version:<19} {names:<21} {time:<25} {:<6} {label:<15} {retention}",
+                entry.changed_paths
+            );
+        }
+        let version = if args.pinned {
+            let mut pins = entries.iter().flat_map(|e| &e.pins);
+            let pin = pins.next().context("missing pin")?;
+            if pins.next().is_some() {
+                println!("Choose a pinned version to review:");
+                for name in entries.iter().flat_map(|e| &e.pins) {
+                    println!("  pvisor review {source}@{name} --diff");
+                }
+                return Ok(());
+            }
+            pin.as_str()
+        } else {
+            "latest"
+        };
+        println!("Saved states, not every write. To compare with the original project:");
+        println!("  pvisor review {source}@{version} --diff");
+        if !history.is_live() {
+            println!("  pvisor inspect --files {source}@{version} -- ls");
+            println!("  pvisor export {source}@{version} --path FILE -o NEWDIR");
+        }
+        print_version_exec(record, &source, version);
+        return Ok(());
+    }
+    let from = args
+        .from
+        .as_deref()
+        .map(|id| history.resolve(id).map(|v| v.id.as_str()))
+        .transpose()?;
+    let to = args
+        .at
+        .as_deref()
+        .or(args.to.as_deref())
+        .context("missing destination version")?;
+    let to = history.resolve(to)?.id.as_str();
+    let changes = match from {
+        Some(id) => history.changes(Some(id), to)?,
+        None => history.proposal(to)?,
+    };
+    if args.json {
+        response["from"] = from.unwrap_or("original_project").into();
+        response["to"] = to.into();
+        response["changes"] = serde_json::to_value(changes)?;
+        println!("{}", serde_json::to_string_pretty(&response)?);
+        return Ok(());
+    }
+    println!(
+        "Saved workspace {} → {to} (read-only, not current stage): {} changes",
+        from.unwrap_or("original project"),
+        changes.len()
+    );
+    let mut remaining = args.max_diff_bytes;
+    for change in changes {
+        println!("  {:?} {:?}", change.kind, change.path);
+        if !args.diff {
+            continue;
+        }
+        let read = |id, kind| match kind {
+            None => Ok(Some(Vec::new())),
+            Some(ChangeEntryType::File) => match id {
+                Some(version) => {
+                    history.read(version, Path::new(&change.path), args.max_diff_file_bytes)
+                }
+                None => history.read_original(Path::new(&change.path), args.max_diff_file_bytes),
+            },
+            _ => Ok(None),
+        };
+        let (Some(old), Some(new)) = (
+            read(from, change.old_type)?,
+            read(Some(to), change.new_type)?,
+        ) else {
+            println!("  large or non-regular file; content diff skipped");
+            continue;
+        };
+        if !crate::terminal::diff::is_text(&old) || !crate::terminal::diff::is_text(&new) {
+            println!("  binary file; content diff skipped");
+            continue;
+        }
+        let output = crate::terminal::diff::unified(&old, &new, &change.path)?;
+        if crate::terminal::diff::print_bounded_diff(&output, &mut remaining) {
+            println!("  … diff output truncated at {} bytes", args.max_diff_bytes);
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn print_diffs(

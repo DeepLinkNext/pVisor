@@ -245,7 +245,8 @@ passes declarations into `OverlayLayout::with_lower_mutability`.
 The shared Core caches only successful immutable physical-lower metadata and
 parent identities, not merged results or policy/observations. Upper and mutable
 precedence checks stay fresh. This Core cache does not itself enable the explicit
-kernel policy described below. For the older Core-cache A/B use
+kernel policy described below. For the older Core-cache A/B use a
+`pvisor-overlay-core/test_utils` build and
 identical declarations with `PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE=1` set before
 starting the host request process versus unset. `PVISOR_FS_PROFILE=1` exposes
 Core hit/miss/eviction `units`; see the overlay-core README for bounds and exact

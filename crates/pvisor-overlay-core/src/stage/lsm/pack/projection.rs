@@ -14,14 +14,22 @@ impl StagePack {
     /// stopping all writers. This neither seals the stage nor applies changes.
     /// On error the partial stage must not be sealed or reused.
     pub fn project_upper(&self, base: Revision, core: &OverlayCore) -> io::Result<()> {
-        if self.layers.len() != 2
-            || self.delta_base() != Some(base)
+        let (baseline, uppers) = self
+            .layers
+            .split_last()
+            .ok_or_else(|| invalid("missing workspace baseline"))?;
+        if uppers.last().and_then(|layer| layer.base) != Some(base)
             || fs::read_dir(core.upper())?.next().is_some()
         {
             return Err(invalid("expected a fresh stage and its workspace delta"));
         }
         let mut delta = Delta::default();
-        self.layers[0].merge(&mut delta)?;
+        // A historical execution inherits a saved upper. Project its net
+        // effects, including whiteouts, against the original project.
+        for layer in uppers.iter().rev() {
+            layer.merge(&mut delta)?;
+        }
+        delta.prune();
         let mut dirs = BTreeSet::new();
         let mut links = BTreeMap::new();
         let mut times = Vec::new();
@@ -33,7 +41,7 @@ impl StagePack {
                 .as_ref()
                 .ok_or_else(|| invalid("untyped upper"))?;
             let path = core.upper_path(rel);
-            let inherited = self.layers[1].get(name)?;
+            let inherited = baseline.get(name)?;
             if let Some(parent) = rel.parent() {
                 if !dirs.contains(parent) {
                     return Err(invalid("upper parent is not a directory"));
@@ -109,7 +117,7 @@ impl StagePack {
             if !rel.parent().is_some_and(|p| dirs.contains(p)) {
                 return Err(invalid("whiteout outside upper directory"));
             }
-            if self.layers[1].get(name)?.is_some() {
+            if baseline.get(name)?.is_some() {
                 let leaf = rel
                     .file_name()
                     .ok_or_else(|| invalid("missing whiteout name"))?;

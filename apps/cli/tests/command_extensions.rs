@@ -1056,7 +1056,7 @@ fn kernel_help_discovers_commands() {
     assert_eq!(command_names(&help, "Coding agents"), ["onboard"]);
     assert_eq!(
         command_names(&help, "Core changes"),
-        ["apply", "drop", "review"]
+        ["apply", "drop", "history", "review"]
     );
     assert_eq!(
         command_names(&help, "State management"),

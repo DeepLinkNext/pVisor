@@ -191,7 +191,10 @@ impl SessionCommand {
         let root = std::fs::canonicalize(&root)
             .with_context(|| format!("resolve durable Session root {}", root.display()))?;
         match self {
-            Self::Status(a) => a.selector = Some(root),
+            Self::Status(a) => {
+                a.container = container;
+                a.selector = Some(root);
+            }
             Self::Inspect(a) => a.selector = Some(root),
             Self::Review(a) => {
                 a.container = container;

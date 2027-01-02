@@ -53,6 +53,86 @@ fn selection(record: &ExecutionRecord) -> SessionSelection {
     }
 }
 
+#[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+#[rstest::rstest]
+#[case::confirmed("confirmed")]
+#[case::tampered("tampered")]
+#[case::wrong_tip("wrong-tip")]
+#[case::uncommitted("uncommitted")]
+fn workspace_versions_follow_confirmed_publications_only(#[case] case: &str) -> anyhow::Result<()> {
+    use pvisor_overlay_core::{OverlayCore, stage::lsm::LsmStage};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let mut record = uncommitted(&root);
+    let project = root.join("target");
+    record.workspace = Some(project.clone());
+    let app = Path::new("app");
+    fs::write(project.join(app), "original")?;
+    fs::write(project.join("keep"), "unchanged")?;
+    let core = OverlayCore::new(vec![project.clone()], root.join("upper"), None)?;
+    let dir = root.join("work/workspace-wal");
+    fs::create_dir(&dir)?;
+    let mut store = LsmStage::create_segmented(&dir)?;
+    let genesis = store.head();
+    let tree = store.capture_tree(&core)?;
+    let base = store.compact_range(genesis, tree)?;
+    let noop = store.capture_delta(base, &core)?;
+    fs::write(root.join("upper/app"), "working")?;
+    let first = store.capture_delta(base, &core)?;
+    fs::write(root.join("upper/app"), "broken")?;
+    let tip = store.capture_delta(base, &core)?;
+    assert_eq!(store.parent(tip)?, Some(base));
+    let reported = dir.join("reported");
+    fs::write(&reported, serde_json::to_vec(&[base, noop, first, tip])?)?;
+    fs::write(dir.join("receipt"), serde_json::to_vec(&(base, tip))?)?;
+    versions::seal(&mut record, &store, base, tip)?;
+    versions::name_revision(&dir, "unchanged", noop)?;
+    versions::name_revision(&dir, "tested", first)?;
+    drop(store);
+    drop(core);
+    if case == "uncommitted" {
+        record.write()?;
+    } else {
+        crate::execution_fixture::publish(&record, None);
+    }
+    if case == "tampered" {
+        fs::write(&reported, serde_json::to_vec(&[base, tip])?)?;
+    } else if case == "wrong-tip" {
+        fs::write(dir.join("receipt"), serde_json::to_vec(&(base, first))?)?;
+    }
+    fs::write(project.join("keep"), "host changed later")?;
+    let result =
+        SessionService::workspace_versions(&ServiceContext::default(), &selection(&record));
+    if case != "confirmed" {
+        assert!(result.is_err(), "{case}");
+        return Ok(());
+    }
+    let history = result?;
+    assert_eq!(history.entries().len(), 3);
+    assert_eq!(history.resolve("unchanged")?.id, "v1");
+    assert_eq!(history.resolve("tested")?.id, "v2");
+    history.name("2", "tested")?;
+    assert!(history.name("latest", "tested").is_err());
+    for reserved in ["1", "v2", "initial", "latest", "a..b", "../bad", ""] {
+        assert!(history.name("2", reserved).is_err());
+    }
+    assert_eq!(history.read("v2", app, 100)?, Some(b"working".to_vec()));
+    assert_eq!(history.read("v3", app, 100)?, Some(b"broken".to_vec()));
+    assert_eq!(
+        history.read("v2", Path::new("keep"), 100)?,
+        Some(b"unchanged".to_vec())
+    );
+    assert_eq!(history.changes(Some("v2"), "v3")?[0].path, "app");
+    assert!(history.read("v4", app, 100).is_err());
+    assert!(history.read("v2", Path::new("../app"), 100).is_err());
+    assert_eq!(
+        fs::read(history.checkout("v2")?.path().join(app))?,
+        b"working"
+    );
+    Ok(())
+}
+
 #[rstest::rstest]
 fn seed_project_pins_only_a_matching_stopped_vm() -> anyhow::Result<()> {
     let parent = tempfile::tempdir()?;

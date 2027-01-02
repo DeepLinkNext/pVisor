@@ -2,6 +2,25 @@ use super::*;
 use rstest::rstest;
 
 #[rstest]
+fn published_view_excludes_later_writes_without_taking_the_writer_lease() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = Path::new("file");
+    let mut writer = LsmStage::create_segmented(root.path())?;
+    let first = writer.commit(&[Edit::Put(file, b"first")])?;
+    let later = writer.commit(&[Edit::Put(file, b"later")])?;
+    let view = LsmStage::published_view(root.path(), first)?;
+    assert_eq!(view.latest(), first);
+    assert!(view.read(later, file).is_err());
+    writer.commit(&[Edit::Put(file, b"last")])?;
+    assert_eq!(view.read(first, file)?.unwrap(), b"first");
+    let mut forged = first;
+    forged.digest[0] ^= 1;
+    assert!(LsmStage::published_view(root.path(), forged).is_err());
+    assert!(LsmStage::open(root.path(), later).is_err());
+    Ok(())
+}
+
+#[rstest]
 #[case::different_base(true)]
 #[case::missing_whiteout(false)]
 fn delta_replay_checks_base_and_compacted_source(#[case] wrong_base: bool) -> io::Result<()> {

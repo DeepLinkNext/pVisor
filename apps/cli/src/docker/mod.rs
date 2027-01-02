@@ -289,6 +289,9 @@ impl DockerCommand {
   and a deletion manifest. System apply requires a root-owned stage and
   effective root and is not an atomic upgrade.")]
 pub(super) struct ContainerArgs {
+    /// Require saved workspace versions for one OCI :stage bind; never fall back to native staging.
+    #[arg(long, conflicts_with = "workspace_stage")]
+    versioned: bool,
     #[command(flatten)]
     foreground: crate::session::args::ForegroundOptions,
     #[command(flatten)]
@@ -776,6 +779,9 @@ pub(super) struct Inspect {
     /// Open the filesystem at a task checkpoint.
     #[arg(long, requires = "files")]
     checkpoint: Option<String>,
+    /// Inspect a saved workspace version from pvisor history.
+    #[arg(long, requires = "files", conflicts_with = "checkpoint")]
+    at: Option<String>,
     /// Look up tasks in this directory.
     #[arg(
         long = "store",
@@ -850,9 +856,12 @@ pub(super) struct Attach {
     container: String,
 }
 
-/// Run a command in a container or a live Linux Host sandbox.
+/// Run a command in a live container or sandbox, or start a fresh offline VM from NAME@VERSION.
 #[derive(Debug, Args)]
 pub(super) struct Exec {
+    /// Name the independent child created by NAME@VERSION.
+    #[arg(long)]
+    name: Option<String>,
     /// Override the terminal escape sequence (default: ctrl-p,ctrl-q).
     #[arg(long)]
     detach_keys: Option<detach::Keys>,

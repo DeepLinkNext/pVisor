@@ -241,11 +241,12 @@ pin 在命令退出和 GC 后仍保留，外部修改 store 不受支持。
 
 该选择认证 rootfs 的物理 lower 所有权，workspace 默认保持 live。普通路径和
 OCI/lazy 投影继续使用原声明；`rootfs_immutable` 仍只控制 apply 限制。
-Linux x86_64 的认证 prepared rootfs 在 fresh native 启动时，若宿主环境未设置
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION`，会自动向该 native child 请求只读 FLUSH 消除；
-显式 `0` 保留原行为。旧 guest 或未满足本地 Immutable 只读资格的 fd 回退原 FLUSH。
+Linux x86_64 的认证 prepared rootfs 在 fresh native 启动时，自动为该 VM 请求只读 FLUSH 消除。
+在 `[vm]` 下设置 `preserve_readonly_flush = true` 可保留原 FLUSH 行为。此单 VM 选项替代
+`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0`，不再读取该环境变量。
+旧 guest 或未满足本地 Immutable 只读资格的 fd 回退原 FLUSH。
 未选择并认证 prepared rootfs 的 SDK 调用（包括仅使用 `with_rootfs_base` 提供 owner），
-以及 macOS，在变量缺省时保持原 FLUSH 行为。该选择器不启用负项缓存、WB 或 DAX；
+以及 macOS，保持原 FLUSH 行为。该选择器不启用负项缓存、WB 或 DAX；
 准备和运行性能需分开测量。
 
 ### 封存工作区 {#prepared-workspace}
@@ -268,7 +269,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 不会每次重新封存；持久 pin 跨命令退出和 GC 保留，外部改写 store 不受支持。
 该字段沿用[prepared rootfs 的限定只读 FLUSH 默认](#prepared-rootfs)。Linux 上的 Rust native guest
 按实际打开的 lower 文件自动复用不可变数据页，不要求使用此字段，也不改变 live 目录的可见性。
-负项缓存、WB 和 DAX 不因此开启；显式 `PVISOR_VM_FS_READONLY_FLUSH_ELISION=0`
+负项缓存、WB 和 DAX 不因此开启；显式 `vm.preserve_readonly_flush = true`
 保留原 FLUSH。准备费用与运行耗时分别测量。
 
 ### Gateway 路由
@@ -318,6 +319,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `vm.prepared_rootfs.store` | `PathBuf` | `未设置` | 选择时必填；私有 SnapshotStore，执行调用者 cwd 下解析并持久化 canonical 路径；`--rootfs-base-store` |
 | `vm.prepared_rootfs.base` | `BaseReference` | `未设置` | 选择时必填；已由 store 持久 pin 的基底标识 |
 | `vm.prepared_rootfs.base.id` | `String` | `未设置` | 选择时必填；64 位小写十六进制 seal SHA-256；`--rootfs-base` |
+| `vm.preserve_readonly_flush` | `bool` | `未设置` | 省略时默认为 `false`。设为 `true` 可为封存 rootfs 的只读句柄保留普通 FLUSH |
 | `vm.image` | `Option<String>` | `未设置` | OCI 镜像，替代 rootfs 目录；`--rootfs image=IMAGE` |
 | `vm.image_store` | `Option<PathBuf>` | `未设置` | OCI 缓存路径；`--image-store` |
 | `vm.rootfs_immutable` | `bool` | `false` | 拒绝将变更 apply 到 rootfs lower |

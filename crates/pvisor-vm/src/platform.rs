@@ -42,6 +42,13 @@ impl RuntimeSupport for VmPlatform {
             not(any(feature = "tee", feature = "efi", feature = "aws-nitro"))
         ))
     }
+    fn validate_guest_writeback() -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(value) = std::env::var_os(crate::env::fs::WRITEBACK) {
+            crate::env::fs::guest_writeback(&value)?;
+        }
+        Ok(())
+    }
     fn resolve_firmware_path(directory: Option<&Path>) -> io::Result<PathBuf> {
         crate::firmware_store::resolve(directory)
     }

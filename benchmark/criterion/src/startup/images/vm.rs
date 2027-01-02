@@ -542,9 +542,6 @@ fn environment(protocol: &Value, output: &Path) -> BTreeMap<String, String> {
         ),
         ("PVISOR_STARTUP_TIMING", "0".into()),
         ("PVISOR_FS_PROFILE", "0".into()),
-        ("PVISOR_LAZY_IMAGE_V2", "1".into()),
-        ("PVISOR_LAZY_INDEX_PAGES", "1".into()),
-        ("PVISOR_LAZY_BRIDGE_V2", "1".into()),
         ("TMPDIR", "/tmp".into()),
         ("XDG_RUNTIME_DIR", "/tmp".into()),
         (

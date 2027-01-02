@@ -178,6 +178,9 @@ impl WalSpool {
     }
 
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        #[cfg(not(test))]
+        let pos = offset;
+        #[cfg(test)]
         let pos = if self.stage.handoff_enabled() {
             offset & !crate::root_stage::WAL_CHECKPOINT_READ
         } else {
@@ -572,6 +575,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut buf = vec![0; size as usize];
         if append {
             r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+            #[cfg(test)]
             if offset == crate::root_stage::WAL_HANDOFF {
                 return match spool.stage.handoff(&spool.file, &buf) {
                     Ok(()) => reply_ok(Some(WriteOut { size, padding: 0 }), None, header.unique, w),
@@ -2197,7 +2201,9 @@ impl<F: FileSystem + Sync> Server<F> {
             let mut bytes = [0u8; 8];
             r.read_exact(&mut bytes).map_err(Error::DecodeMessage)?;
             if let Some(record) = self.phase_profiles(u64::from_le_bytes(bytes)) {
-                eprintln!("pvisor-fs-profile-phase {record}");
+                if let Err(error) = pvisor_overlay_core::profile::emit_phase(&record) {
+                    return reply_error(error, in_header.unique, w);
+                }
             }
             return reply_ok(Some(IoctlOut::default()), None, in_header.unique, w);
         }

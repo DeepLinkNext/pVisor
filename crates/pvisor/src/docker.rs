@@ -401,6 +401,9 @@ pub struct Create {
     /// Enable live, same-host copy-on-write forks on Linux x86-64.
     #[serde(default)]
     pub branchable: bool,
+    /// Require workspace publications on every launch. Native staging is not a fallback.
+    #[serde(default)]
+    pub versioned: bool,
 }
 
 /// Read-only compatibility snapshot of a container-profile Session. This value
@@ -408,6 +411,8 @@ pub struct Create {
 /// authoritative Session before writing it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Instance<Backing = CachedImage> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_seed: Option<String>,
     /// Compatibility-view version (1), not the durable Session schema.
     pub schema: u32,
     /// Full 64-hex container ID.
@@ -1375,9 +1380,19 @@ impl Store {
 
     fn create_resolving(
         &self,
+        config: Create,
+        membership: Option<compose::Membership>,
+        resolve: impl FnOnce(&str) -> anyhow::Result<Image>,
+    ) -> anyhow::Result<Instance> {
+        self.create_with_seed(config, membership, resolve, None)
+    }
+
+    fn create_with_seed(
+        &self,
         mut config: Create,
         membership: Option<compose::Membership>,
         resolve: impl FnOnce(&str) -> anyhow::Result<Image>,
+        seed: Option<(tempfile::TempDir, String)>,
     ) -> anyhow::Result<Instance> {
         lifecycle::validate(&config)?;
         managed::validate_config(&config)?;
@@ -1634,7 +1649,15 @@ impl Store {
         labels.retain(|key, _| !key.starts_with("io.pvisor.compose."));
         labels.extend(config.labels);
         config.labels = labels;
+        let workspace_seed = if let Some((seed, digest)) = seed {
+            fs::rename(seed.path(), directory.join("workspace-seed"))?;
+            File::open(&directory)?.sync_all()?;
+            Some(digest)
+        } else {
+            None
+        };
         let profile = ContainerProfile {
+            workspace_seed,
             name,
             image,
             config,
@@ -1749,6 +1772,10 @@ impl Store {
             }
             if !starting {
                 ensure!(!active, "container is already running or starting");
+                ensure!(
+                    instance.workspace_seed.is_none() || instance.generation.is_empty(),
+                    "a historical execution is single-use; start another with pvisor exec NAME@VERSION"
+                );
                 ensure!(
                     !self.directory(&instance.id).join("fork.json").is_file(),
                     "a stopped live-fork child requires a new fork from its source"
@@ -3011,7 +3038,7 @@ fn run_owner_generation(
                         )
                     })?;
                 let code = runner_exit(status)?;
-                staging::finish_storage(&stages, storage)?;
+                staging::finish_storage(&mut stages, storage)?;
                 return Ok(code);
             }
             if let Some(health) = &mut health {
@@ -3072,7 +3099,7 @@ fn run_owner_generation(
                 reaped_owner = Some(owner);
                 if !stages.is_empty() {
                     staging::finish_storage(
-                        &stages,
+                        &mut stages,
                         read_image_boot(&directory, &instance.generation)?,
                     )?;
                 }
@@ -3331,11 +3358,12 @@ fn private_lower_mutability(
 }
 
 fn image_kernel(config: &Create) -> io::Result<GuestKernel> {
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    use pvisor_vm::api::{RuntimeSupport, VmPlatform};
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    VmPlatform::validate_guest_writeback()?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let available = {
-        use pvisor_vm::api::{RuntimeSupport, VmPlatform};
-        VmPlatform::has_workspace_wal()
-    };
+    let available = VmPlatform::has_workspace_wal();
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let available = false;
     select_image_kernel(
@@ -3715,6 +3743,7 @@ fn run_vm<Backing>(
         },
         boot,
         snapshot: instance.config.branchable,
+        readonly_flush_elision: false,
         guest,
         root,
         filesystems,
@@ -3722,7 +3751,19 @@ fn run_vm<Backing>(
         #[cfg(target_os = "linux")]
         access,
     }
-    .image(instance.config.shared_kernel_base)?;
+    .image(
+        instance.config.shared_kernel_base,
+        instance.workspace_seed.is_some(),
+    )?;
+    if instance.config.versioned {
+        use crate::execution_inputs::ImageStorage;
+        match &storage {
+            ImageStorage::NativeReason(reason) => bail!("--versioned: {reason}"),
+            ImageStorage::Native => bail!("--versioned requires workspace WAL support"),
+            #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+            ImageStorage::WorkspaceWal(_) => {}
+        }
+    }
     let boot_receipt = serde_json::to_vec(&(&instance.generation, storage))?;
     // Namespace setup must precede the lifetime reader and all VMM threads.
     std::thread::spawn(|| {
@@ -4279,7 +4320,7 @@ mod tests {
             }
         }
         let storage = crate::execution_inputs::ImageStorage::WorkspaceWal(base);
-        let result = staging::finish_storage(&stages, storage)
+        let result = staging::finish_storage(&mut stages, storage)
             .and_then(|()| staging::complete(&mut stages, 0));
         let error = result.unwrap_err();
         if fault == "foreign" {
@@ -4963,6 +5004,7 @@ mod tests {
             healthcheck: None,
             no_healthcheck: false,
             branchable: false,
+            versioned: false,
         }
     }
     #[test]
@@ -5795,6 +5837,7 @@ mod tests {
             .join(crate::runtime::session_execution::STATE);
         fs::write(state, b"invalid").unwrap();
         assert!(store.observe_instance_by_id(&target.id).is_err());
+        assert!(store.resolve_for_mutation(&target.id).is_err());
     }
 
     #[test]
@@ -5817,6 +5860,11 @@ mod tests {
         assert_eq!(observed.id, target.id);
         assert_eq!(observed.generation, target.generation);
         assert!(store.resolve(&target.id).is_err());
+        assert_eq!(
+            store.resolve_for_mutation(&target.id).unwrap().id,
+            target.id
+        );
+        assert!(store.resolve_for_mutation(&target.id[..12]).is_err());
         store.force_remove(&target.id, false).unwrap();
         assert!(!store.directory(&target.id).exists());
     }

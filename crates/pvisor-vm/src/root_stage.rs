@@ -25,6 +25,7 @@ use std::{
 use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
 
 pub(crate) use model::WAL_RELEASE;
+#[cfg(test)]
 pub(crate) use model::handoff::{INSTALL as WAL_HANDOFF, READ as WAL_CHECKPOINT_READ};
 pub(crate) const WAL_MAX_BYTES: u64 = model::ROOT_WAL_MAX_BYTES as u64;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -142,8 +143,8 @@ struct ReplicaTemplate {
 
 pub(crate) struct RootStage {
     workspace: Option<std::sync::Mutex<workspace::Workspace>>,
+    #[cfg(test)]
     handoff: Option<batch::handoff::Index>,
-    tree_sync: bool,
     segmented: std::sync::OnceLock<segments::Branch>,
     image_digest: Option<[u8; 32]>,
     template: Arc<ReplicaTemplate>,
@@ -166,15 +167,10 @@ impl RootStage {
         mask: Option<String>,
         fork_root: Option<PathBuf>,
     ) -> Self {
-        let handoff = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && fork_root.is_none()
-            && std::env::var_os("PVISOR_WAL_HANDOFF").is_some_and(|v| v == "1");
         Self {
             workspace: None,
-            handoff: handoff.then(batch::handoff::Index::default),
-            tree_sync: cfg!(target_os = "linux")
-                && fork_root.is_some()
-                && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|value| value == "tree"),
+            #[cfg(test)]
+            handoff: None,
             image_digest: None,
             template: Arc::new(ReplicaTemplate {
                 fork_root,
@@ -325,11 +321,13 @@ impl RootStage {
                 continue;
             }
             let len = range.end - start;
+            #[cfg(test)]
             if let Some(index) = &self.handoff {
                 index.release(window, start, len)?;
-            } else {
-                punch(window, wal_spool_offset(start), len)?;
+                released += len;
+                continue;
             }
+            punch(window, wal_spool_offset(start), len)?;
             released += len;
         }
         Ok(released)

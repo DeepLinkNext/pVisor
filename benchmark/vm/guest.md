@@ -109,7 +109,7 @@ VM API 运行器时保留各自 checkout 中的 `vm_api_case`：基线适配器�
 mise run fw -- build --target x86_64-unknown-linux-musl  # 记下输出的 Linux 固件文件路径
 native="$(mise run kernel -- build --prepare-toolchain)"
 PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" mise exec -- \
-  cargo build --release --locked -p pvisor-vm --example vm_api_case
+  cargo build --release --locked -p pvisor-vm --features test_utils --example vm_api_case
 ```
 
 从候选 checkout 运行下列 Bash 命令。`BASE_VM`、`BASE_FW`、`CANDIDATE_VM`、

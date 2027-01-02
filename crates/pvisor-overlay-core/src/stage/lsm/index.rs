@@ -15,6 +15,14 @@ impl Index {
         let directory = tempfile::Builder::new()
             .prefix("index-")
             .tempdir_in(stage.canonicalize()?.join("workspace"))?;
+        Self::open(directory)
+    }
+
+    pub(super) fn reader() -> io::Result<Self> {
+        Self::open(tempfile::tempdir()?)
+    }
+
+    fn open(directory: tempfile::TempDir) -> io::Result<Self> {
         let seq = SequenceNumberCounter::default();
         let visible = SequenceNumberCounter::default();
         let tree = Config::new(directory.path(), seq.clone(), visible.clone())

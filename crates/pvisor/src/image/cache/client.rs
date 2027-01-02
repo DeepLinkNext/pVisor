@@ -26,6 +26,7 @@ struct PoolState {
 struct ConnectionPool {
     state: Mutex<PoolState>,
     available: Condvar,
+    #[cfg(test)]
     enabled: bool,
 }
 
@@ -326,8 +327,8 @@ impl CacheClient {
                     pool: ConnectionPool {
                         state: Mutex::new(PoolState::default()),
                         available: Condvar::new(),
-                        enabled: std::env::var_os("PVISOR_LAZY_IMAGE_V2").as_deref()
-                            != Some(std::ffi::OsStr::new("0")),
+                        #[cfg(test)]
+                        enabled: true,
                     },
                 },
             }
@@ -345,13 +346,18 @@ impl CacheClient {
     pub(crate) fn resolve_image_source(
         store: &crate::image::store::LocalStore,
     ) -> anyhow::Result<Self> {
-        if crate::env::required_unicode(SERVER_ENV).as_deref() == Ok("off")
+        let config = CacheConfig::from_env()?;
+        if config.location == "off"
             && crate::env::os(super::config::BACKEND_ENV).is_none()
             && crate::env::os(super::config::LOCATION_ENV).is_none()
         {
+            ensure!(
+                !config.read_only,
+                "{} requires an object repository; {SERVER_ENV}=off selects a writable local pool",
+                super::config::READ_ONLY_ENV
+            );
             return Self::local(store);
         }
-        let config = CacheConfig::from_env()?;
         let explicit = crate::env::cache::explicit();
         if !explicit && config.socket_path_too_long() {
             return Self::local(store);
@@ -552,7 +558,11 @@ impl CacheClient {
                     },
                 )?;
                 let result = receive_response(&mut stream, expected)?;
-                lease.reusable = pool.enabled;
+                lease.reusable = true;
+                #[cfg(test)]
+                if !pool.enabled {
+                    lease.reusable = false;
+                }
                 Ok::<_, anyhow::Error>(result)
             })();
             match execution {
@@ -1490,15 +1500,17 @@ pub(super) mod tests {
             let result = CacheClient::resolve_image_source(&store);
             if matches!(
                 case.as_str(),
-                "off" | "off-with-invalid-overrides" | "long-default"
+                "off" | "off-with-token" | "off-false" | "off-0" | "long-default"
             ) {
                 assert!(result.unwrap().is_local_pool());
             } else {
-                assert!(result.is_err(), "{case} must not select the local pool");
+                let error = result.err().expect("must not select the local pool");
                 if case.starts_with("long-") {
-                    let reason = format!("{:#}", result.err().unwrap());
+                    let reason = format!("{error:#}");
                     assert!(reason.contains("socket path is too long"), "{reason}");
                     assert!(!reason.contains("start `pvisor daemon"), "{reason}");
+                } else if case.starts_with("off-") {
+                    assert!(error.to_string().contains(super::super::READ_ONLY_ENV));
                 }
                 assert!(
                     !store.pool().exists(),
@@ -1526,7 +1538,12 @@ pub(super) mod tests {
             ("long-server", "", "", ""),
             ("long-location", "", "", ""),
             ("off", "", "", "off"),
-            ("off-with-invalid-overrides", "", "", "off"),
+            ("off-with-token", "", "", "off"),
+            ("off-false", "", "", "off"),
+            ("off-0", "", "", "off"),
+            ("off-true", "", "", "off"),
+            ("off-1", "", "", "off"),
+            ("off-invalid", "", "", "off"),
         ] {
             let home = tempfile::tempdir().unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1569,10 +1586,11 @@ pub(super) mod tests {
                     child.env(TOKEN_ENV, "explicit-token");
                 }
             }
-            if case == "off-with-invalid-overrides" {
+            if case == "off-with-token" {
                 use std::os::unix::ffi::OsStringExt;
                 child.env(TOKEN_ENV, std::ffi::OsString::from_vec(vec![0xff]));
-                child.env(super::super::READ_ONLY_ENV, "invalid");
+            } else if let Some(value) = case.strip_prefix("off-") {
+                child.env(super::super::READ_ONLY_ENV, value);
             }
             for (key, value) in [
                 (super::super::BACKEND_ENV, backend),
@@ -1647,7 +1665,7 @@ pub(super) mod tests {
         mut client: CacheClient,
         enabled: bool,
     ) -> CacheClient {
-        // Tests are independent of the parent's private rollout setting.
+        // Single-request fixture servers need a fresh connection per exchange.
         let CacheTransport::Server { pool, .. } = &mut client.transport else {
             panic!()
         };
@@ -1982,11 +2000,7 @@ pub(super) mod tests {
                 write_frame(&mut socket, &Response::Ready).unwrap();
             }
         });
-        let mut client = CacheClient::new(address, Some("secret".into())).unwrap();
-        let CacheTransport::Server { pool, .. } = &mut client.transport else {
-            panic!()
-        };
-        pool.enabled = true;
+        let client = CacheClient::new(address, Some("secret".into())).unwrap();
         client.request(Request::Ping).unwrap();
         let CacheTransport::Server { pool, .. } = &client.transport else {
             panic!()

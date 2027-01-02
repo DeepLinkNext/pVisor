@@ -133,7 +133,6 @@ fn image_delta_survives_reopen_and_mutation(#[case] mutation: DeltaMutation) {
             Arc::new(InodeAllocator::new()),
             false,
             None,
-            false,
             Some(percent),
         )
         .unwrap()

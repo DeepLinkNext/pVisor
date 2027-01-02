@@ -45,9 +45,8 @@ class RepeatedLookupTests(unittest.TestCase):
     def test_negative_lookup_traffic_and_mutation_visibility(self):
         counts = []
         for enabled in ("0", "1"):
-            env = dict(os.environ, PVISOR_FS_PROFILE="1", PVISOR_VM_GUEST_CACHE=enabled,
-                       PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE="1",
-                       PVISOR_VM_FS_NEGATIVE_ENTRY_CACHE="0")
+            env = dict(os.environ, PVISOR_GUEST_KERNEL="linux", PVISOR_FS_PROFILE="1",
+                       PVISOR_VM_GUEST_CACHE=enabled, PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE="1")
             command = [env.get("PVISOR_TEST_CLI", "pvisor"), "run", "--rm",
                        "--network", "none", "--entrypoint", "/usr/local/bin/python3",
                        IMAGE, "-c", GUEST]
@@ -86,8 +85,8 @@ for i in range(2000):
         checkpoint(2)
 checkpoint(3)
 """
-        env = dict(os.environ, PVISOR_FS_PROFILE="1", PVISOR_VM_GUEST_CACHE="1",
-                   PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE="1", PVISOR_VM_FS_NEGATIVE_ENTRY_CACHE="0")
+        env = dict(os.environ, PVISOR_GUEST_KERNEL="linux", PVISOR_FS_PROFILE="1",
+                   PVISOR_VM_GUEST_CACHE="1", PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE="1")
         command = [env.get("PVISOR_TEST_CLI", "pvisor"), "run", "--rm", "--network", "none",
                    "--entrypoint", "/usr/local/bin/python3", IMAGE, "-c", guest,
                    env["PVISOR_PREFETCH_TEST_LARGE_DIR"]]

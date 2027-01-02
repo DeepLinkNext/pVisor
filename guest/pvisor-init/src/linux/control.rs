@@ -53,13 +53,17 @@ pub(super) fn listener() -> io::Result<OwnedFd> {
 }
 
 fn notify_host_ready() -> io::Result<()> {
+    host_socket(control::CONTROL_READY_PORT).map(drop)
+}
+
+fn host_socket(port: u32) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     check(fd)?;
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
     let address = libc::sockaddr_vm {
         svm_family: libc::AF_VSOCK as _,
         svm_reserved1: 0,
-        svm_port: control::CONTROL_READY_PORT,
+        svm_port: port,
         svm_cid: libc::VMADDR_CID_HOST,
         svm_zero: [0; 4],
     };
@@ -69,7 +73,31 @@ fn notify_host_ready() -> io::Result<()> {
             (&address as *const libc::sockaddr_vm).cast(),
             std::mem::size_of_val(&address) as _,
         )
-    })
+    })?;
+    Ok(socket)
+}
+
+pub(super) fn save(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.len() > 58 {
+        return Err(io::Error::other("expected a workspace label of 1-58 bytes"));
+    }
+    let target = std::env::var_os("PVISOR_SAVE_MOUNT")
+        .ok_or_else(|| io::Error::other("no versioned workspace"))?;
+    let dir = std::fs::File::open(target)?;
+    // SAFETY: the directory stays open until the barrier completes.
+    check(unsafe { libc::syncfs(dir.as_raw_fd()) })?;
+    let mut socket = std::fs::File::from(host_socket(control::WORKSPACE_SAVE_PORT)?);
+    socket.write_all(&[name.len() as u8])?;
+    socket.write_all(name.as_bytes())?;
+    let mut reply = [0];
+    socket.read_exact(&mut reply)?;
+    if reply != [1] {
+        return Err(io::Error::other(
+            "workspace name rejected or already assigned",
+        ));
+    }
+    println!("Published @guest-{name}");
+    Ok(())
 }
 
 type ExecOutput = Arc<Mutex<Option<UnixStream>>>;
@@ -145,6 +173,19 @@ fn reseed_linux(mut seed: [u8; 32]) -> io::Result<()> {
     check(unsafe { libc::ioctl(random.as_raw_fd(), RNDRESEEDCRNG as _, 0) })
 }
 
+fn workspace_mount(config: &GuestConfig) -> Option<&control::Mount> {
+    config
+        .mounts
+        .iter()
+        .find(|mount| mount.tag == control::WRITABLE_STAGE_TAG)
+}
+
+fn sync_workspace(mount: &control::Mount) -> io::Result<()> {
+    let dir = std::fs::File::open(&mount.target)?;
+    // SAFETY: dir holds the merged workspace open throughout syncfs.
+    check(unsafe { libc::syncfs(dir.as_raw_fd()) })
+}
+
 fn serve(
     mut stream: UnixStream,
     config: &GuestConfig,
@@ -179,6 +220,12 @@ fn serve(
             let seed: [u8; 32] = GuestFrameRead::read_frame(&mut stream)?;
             fork_reply(&mut stream, reseed_linux(seed))
         }
+        Request::SyncWorkspace {} => fork_reply(
+            &mut stream,
+            workspace_mount(config)
+                .ok_or_else(|| io::Error::other("no versioned workspace"))
+                .and_then(sync_workspace),
+        ),
         Request::SyncRoot {} => {
             let root = std::fs::File::open("/")?;
             fork_reply(
@@ -395,6 +442,7 @@ fn serve(
                 })
                 .collect();
             let code = process.wait()?;
+            let publication = workspace_mount(&config).map(sync_workspace).transpose();
             // An output pump that failed before EOF lost stream data; the
             // host must not read the following Exit as a clean result.
             let mut drained = true;
@@ -407,6 +455,16 @@ fn serve(
             let Some(output) = guard.as_mut() else {
                 return Ok(());
             };
+            if let Err(error) = publication {
+                return GuestFrameWrite::write_frame(
+                    output,
+                    &Reply::Error {
+                        message: format!(
+                            "exec exited {code}; workspace publication failed: {error}"
+                        ),
+                    },
+                );
+            }
             if !drained {
                 let _ = GuestFrameWrite::write_frame(
                     output,

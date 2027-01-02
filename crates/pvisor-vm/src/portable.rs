@@ -336,6 +336,14 @@ impl VmConfiguration for VmBuilder {
             Err(unsupported("read-only virtio-fs"))
         }
     }
+    fn can_attach_workspace_wal(&self) -> bool {
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        {
+            VmPlatform::has_workspace_wal() && self.inner.check_stage_profile(false).is_ok()
+        }
+        #[cfg(any(feature = "tee", feature = "aws-nitro"))]
+        false
+    }
     fn stage_filesystem(
         &mut self,
         index: Arc<File>,
@@ -422,6 +430,12 @@ impl VmConfiguration for VmBuilder {
         ))]
         self.inner.prefer_root_stage();
         Ok(())
+    }
+    fn require_root_wal(&mut self) -> io::Result<()> {
+        self.inner.require_root_wal()
+    }
+    fn request_readonly_flush_elision(&mut self) -> io::Result<()> {
+        self.inner.request_readonly_flush_elision()
     }
     fn overlay(&mut self, tag: &str, overlay: OverlayConfig, shm_size: usize) -> io::Result<()> {
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]

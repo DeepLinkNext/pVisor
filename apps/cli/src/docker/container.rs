@@ -25,6 +25,71 @@ fn exec_staged(
 
 pub(super) fn exec(args: Exec, grouped: bool) -> anyhow::Result<i32> {
     let selector = &args.invocation[0];
+    if let Some((source, version)) =
+        crate::session::stage_source::split_version(Path::new(selector))?
+    {
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        bail!("historical exec of {source:?}@{version} requires Linux x86-64 RNGK");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use crate::session::stage_source::{MountHint, resolve};
+            use std::io::IsTerminal;
+            ensure!(
+                args.env.is_empty()
+                    && args.env_files.is_empty()
+                    && args.cwd.is_none()
+                    && args.user.is_none()
+                    && args.detach_keys.is_none(),
+                "historical exec supports --name, -i and -t only; it uses the pinned image, original user and working directory"
+            );
+            ensure!(
+                !args.tty || args.interactive && io::stdin().is_terminal(),
+                "historical exec -t requires -i and a terminal"
+            );
+            let store = Store::discover()?;
+            let home = pvisor::default_session_home();
+            let child = if let Some(instance) = crate::session::stage_source::image(&source, &home)?
+                && instance.state == "running"
+            {
+                let history = store.live_versions(&instance)?;
+                store.branch_version(
+                    &history,
+                    &version,
+                    args.name,
+                    args.invocation[1..].to_vec(),
+                    args.interactive,
+                    args.tty.then(terminal_size),
+                )?
+            } else {
+                let selected = resolve(Some(&source), &home, None, MountHint::Unsupported("exec"))?;
+                store.create_from_version(
+                    &selected.record,
+                    &version,
+                    args.name,
+                    args.invocation[1..].to_vec(),
+                    args.interactive,
+                    args.tty.then(terminal_size),
+                )?
+            };
+            eprintln!(
+                "Created {} from {selector} (fresh offline VM; workspace only, not processes or rootfs edits)",
+                child.name
+            );
+            return super::run::launch(
+                store,
+                child,
+                false,
+                Connection {
+                    detach_keys: None,
+                    sig_proxy: true,
+                },
+            );
+        }
+    }
+    ensure!(
+        args.name.is_none(),
+        "--name requires a saved workspace target such as edit@2"
+    );
     if !grouped && let Some(record) = control_target(selector, &pvisor::default_session_home())? {
         return exec_staged(&args, || Ok(record));
     }

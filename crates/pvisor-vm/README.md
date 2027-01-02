@@ -29,7 +29,7 @@ Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rus
 
 x86-64 单 vCPU Rust native guest 默认启用
 [实验性 vDSO 短路](../../guest/kernel/README.md#experimental-x86-64-vdso-redirection)，
-设置 `PVISOR_RNGK_VDSO_REDIRECT=0` 可关闭。多 vCPU 始终走普通入口，
+仅 `test_utils` 构建可设置 `PVISOR_RNGK_VDSO_REDIRECT=0` 关闭。多 vCPU 始终走普通入口，
 显式设置 `1` 也不会启用重定向。
 开启后内核为每个地址空间映射一个用户只读身份页，支持 `getpid`、`gettid`、
 `getuid`、`geteuid`、`getgid`、`getegid` 和 `time(NULL)` 的短路，不改变 glibc
@@ -46,7 +46,7 @@ Linux Rust native 普通可写、非托管、零 TTL 的直通挂载在没有共
 
 Linux Rust native 可写直通挂载另有两个独立的设备能力：
 
-- `PVISOR_VM_FS_ADAPTIVE_METADATA=1` 开启按路径局部性和队列忙闲程度选择
+- 仅在 `test_utils` 构建中，`PVISOR_VM_FS_ADAPTIVE_METADATA=1` 开启按路径局部性和队列忙闲程度选择
   `LOOKUP` 队列（位 9，默认关闭）。不改变 `GETATTR`、数据读写或屏障的路由。
 - 位 10 允许已通过 `filesystem_with_metadata_ttl` 声明独占、非零 TTL 的目录
   在无数据变更时复用已验证的文件内容和 EOF。它不延长名称或权限的 TTL。
@@ -107,9 +107,14 @@ reporting. Only eligible fork parents release holes in the shared RAM file.
 Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
 宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
 
-On Linux x86-64 KVM, the Rust native snapshot profile requires
-`PVISOR_REQUIRE_ROOT_WAL=1`, one or two vCPUs and live-fork RAM backing
-or a matching child restore. Ineligible roots fail startup. The profile
+Ordinary `stage_rootfs` calls prefer the root WAL and allow overlay fallback.
+When fallback is unacceptable, call `VmConfiguration::require_root_wal` after
+`stage_rootfs` on that builder. The `vm_api_case` hardware probe exposes
+this as `--stage-workspace DIR --require-root-wal`.
+
+On Linux x86-64 KVM, the Rust native snapshot profile always requires the
+root WAL, one or two vCPUs and live-fork RAM backing configured before
+`snapshot_profile` or a matching child restore. Ineligible roots fail startup. The profile
 disables lower and logical data caches, logical directory and negative
 entry caches, and read-only flush elision.
 
@@ -182,11 +187,9 @@ between private inodes to avoid repeated whole-file copies on ext4.
 Ordinary WAL publications without a restore checkpoint keep independent
 replicas.
 
-Fork-enabled Linux roots default to `syncfs` on the host filesystem.
-On a shared volume it can wait for unrelated writes. To test a narrower
-barrier, set `PVISOR_WAL_SYNC=tree` in the host environment before starting
-a fork-enabled VM. This experiment targets ext4. XFS keeps the
-volume barrier. Each replica first scans its entire upper. Later
+Fork-enabled Linux roots use a tree barrier for eligible incremental
+publications on ext4. Other filesystems, including XFS, use `syncfs` on
+the host filesystem. Each replica first scans its entire upper. Later
 publications include directories changed during spare refresh and
 foreground replay. Before exchange the host fsyncs regular files directly
 in these directories and then the directories, deepest first. After
@@ -198,7 +201,7 @@ Unsupported filesystems, symlinks, special files, inaccessible entries
 and scans exceeding 4096 directories or 4096 entries use the volume
 barrier. File or directory sync errors fail the request. A pre-exchange
 failure discards the candidate. After exchange, a retry uses the volume
-barrier before advancing the synced cursor. The opt-in mode does not
+barrier before advancing the synced cursor. The tree barrier does not
 provide crash recovery for live snapshots or cover unrelated host writes.
 
 When a batch releases a pin or uses a tree barrier, the spare starts
@@ -396,11 +399,9 @@ upper. Recovery restores neither VM memory nor running processes.
 
 ### Guest checkpoint handoff (experimental)
 
-Set `PVISOR_WAL_HANDOFF=1` on the host before a fresh independent Linux
-x86_64 RNGK boot. Rebuild both the native kernel bundle and the host. Fork
-roots keep their existing history. Guests without the handoff extension ignore the opt-in flag.
-Use a private scratch directory on a disk filesystem with hard links and
-hole punching. Disable the variable on the next launch to revert.
+Production launches do not negotiate checkpoint handoff. The protocol
+below is exercised in internal tests with private scratch storage, hard
+links and hole punching. Fork and workspace journals do not use it.
 
 After the publication barrier the guest offers complete live 64 KiB blocks
 outside the mapped prefix. The host validates the cursor, waits for the spare
@@ -515,12 +516,12 @@ FS 环境变量名称、默认值和解析规则集中在私有 `src/env.rs`。
 Unix virtio-fs 在 VMM attach 构造边界一次读取并验证 Host FS 环境设置，
 由私有不可变 profile 传给设备、worker 和 overlay；激活和恢复只消费该 profile。
 恢复的请求队列数量仍由快照覆盖构造时的 `PVISOR_VM_FS_WORKERS` 默认拓扑。
-`PVISOR_VM_FS_WRITEBACK` 使用三态规则：仅字符串 `0` 显式关闭，
-其他 UTF-8 值启用；未设置或非 Unicode 在新 session 关闭，但允许恢复快照的 WB 状态。
-共享 OPEN 的非法设置仍仅在创建 OverlayFS 时拒绝，不影响 passthrough/null FS。
+`PVISOR_VM_FS_WRITEBACK` 使用三态规则：`0`、`false`、`off` 显式关闭，
+`1`、`true`、`on` 请求启用；未设置时新 session 关闭，但允许恢复快照的 WB 状态。
+显式关闭拒绝恢复已启用写回的快照。空值、非 UTF-8 或其他值均报错。
+`VmPlatform::validate_guest_writeback` 供宿主启动前检查；设备仍独立验证其进程收到的配置。
 RNGK 的缓存准入取决于挂载契约和会话，见[目录镜像](#guest-目录镜像)和[数据对象](#independent-immutable-lower-data-objects)。
-Linux 固件的目录名、逻辑目录和逻辑数据实验仍独立解析，默认关闭。
-prepared-copy-up 和 object-read-barriers 仍默认关闭，显式值只接受 `0` 或 `1`。
+Linux 固件的根镜像缓存按挂载资格协商。共享 OPEN、预备复制和对象级读取屏障仅用于内部测试。
 `PVISOR_FS_PROFILE` 只控制诊断计数。
 此 profile 不进入公开 API 或快照，也不改变 Windows 独立 FS 的设置读取行为。
 
@@ -1081,7 +1082,7 @@ EOF、错误、取消或越界完成数不登记。提示只包含宿主地址�
 两次 CPU/设备屏障、live-byte 复核及槽位引用合同继续决定是否共享。
 因此可变 rootfs 的普通库读取也能驱动候选发现，不需要把文件声明为不可变，
 也不绕过 Core 的读取授权或把文件身份当作内容相等的证明。
-宿主私有实验变量 `PVISOR_MEMORY_FILE_HINTS=0` 关闭提示以便同制品 A/B；
+物理池自动使用文件提示。仅 `test_utils` 构建可用 `PVISOR_MEMORY_FILE_HINTS=0` 关闭提示以便同制品 A/B；
 未设置或 `1` 开启，其他值在预留 pager 之前拒绝。该变量只在物理池模式读取。
 诊断 `file_hint_candidates_total` 统计被选为优先候选的次数，包含重访，
 不代表实际成功合并、文件命中数或内存节省。
@@ -1333,10 +1334,9 @@ namespace, parent and mount identity, including hardlink aliases, not proof from
 a read-only mount or `frozen_baseline`. Do not declare a merged upper immutable.
 The Core cache is bounded and never bypasses merged precedence, upper markers,
 policy, hardlink checks or baseline read observations. Guest TTLs are unchanged;
-root-device data-page retention is described below. Set
-`PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE=1` in the host runner
-before device construction for the same-contract uncached A/B control; unset
-for caching. `PVISOR_FS_PROFILE=1` reports Core hit/miss/eviction counters; the
+root-device data-page retention is described below. Only builds with
+`pvisor-overlay-core/test_utils` accept `PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE=1`
+for the uncached control. `PVISOR_FS_PROFILE=1` reports Core hit/miss/eviction counters; the
 shared Core README specifies bounds and exact measurement names.
 
 ## Rootfs data-cache default
@@ -1361,13 +1361,14 @@ New VM writeback and
 DAX remain default-off; existing explicit choices and saved writeback sessions
 keep their documented behavior.
 
-Linux firmware accepts `PVISOR_VM_CACHE_EXPERIMENT=root-data` (default) or `off`.
+Linux firmware uses this root-only policy automatically. Workspace mounts
+do not inherit it.
 
 ## Read-only local FLUSH experiment
 
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION=1` opts into a Linux firmware experiment;
-unset or `0` keeps the existing path. Other values fail before filesystem owner
-construction. Host and patched guest negotiate `FsOptions::PVISOR_LOCAL_FLUSH`
+`VmConfiguration::request_readonly_flush_elision` requests negotiation for
+one fresh Linux x86-64 firmware VM. Snapshot and restore profiles retain ordinary
+FLUSH. Host and patched guest negotiate `FsOptions::PVISOR_LOCAL_FLUSH`
 (INIT bit 43); qualified OPENs return `OpenOptions::PVISOR_LOCAL_FLUSH` (bit 29).
 Old guests do not negotiate it and keep ordinary FLUSH, including snapshots.
 It requires guest cache, LinuxComplete permissions, no DAX window, no
@@ -1416,8 +1417,8 @@ unmounted at the end. Existing `review-pages` cases remain separate evidence;
 FLUSH elision makes no claim to repair their data-mapping behavior.
 
 The `stage-upper-flush` guest metadata probe uses a live lower and a journaled
-stage. Run it with Linux firmware and `PVISOR_FS_PROFILE=1`, switching
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0/1` between fresh VMs. It reads and closes
+stage. Run it with Linux firmware and `PVISOR_FS_PROFILE=1`; compare
+`stage-upper-flush-control` with `stage-upper-flush` in fresh VMs. It reads and closes
 the lower, copies it up through a writable open, syncs the write, and reads and
 closes the upper. Compare final protocol counters: only the upper read-only
 close should lose its `FLUSH`; `FSYNC` and `RELEASE` must remain.
@@ -1444,9 +1445,8 @@ new stricter default has no independent end-to-end performance measurement.
 
 ## Standard negative-entry experiment
 
-`PVISOR_VM_FS_NEGATIVE_ENTRY_CACHE=1` enables a separate default-off host
-experiment; unset/`0` preserves ordinary lookup, and other values fail before
-filesystem construction. Setting `1` explicitly promises that upper namespace,
+Production uses ordinary lookup. The internal test fixture for negative
+entries requires that the upper namespace,
 roots, physical ancestors, mounts and relevant directory permissions remain
 owned for this filesystem owner's entire lifetime. All changes must use this
 VM's filesystem connection and its normal mutation/VFS paths; external writers
@@ -1507,10 +1507,9 @@ and independent performance runs remain required before any benefit/default clai
 
 Linux-hosted Rust native guests automatically request immutable data objects on
 overlay devices, including mixed stacks; no prepared-root or workspace selector
-is required. `PVISOR_VM_GUEST_CACHE=0` disables this and other guest protocols.
-Only Linux firmware reads `PVISOR_VM_FS_LOWER_DATA_CACHE` (opt in with `1`,
-disable with `0`). Other values for firmware fail before
-filesystem owner construction. LinuxComplete permissions, guest cache, WB=0, no DAX window and
+is required. Linux firmware automatically selects verified data for eligible
+root image projections with a stable logical namespace; it does not opt arbitrary
+mounts into a physical lower cache. LinuxComplete permissions, guest cache, WB=0, no DAX window and
 no negotiated POSIX/flock remote locking are required. Qualification is per
 opened lower; upper, Mutable, direct-I/O, privilege-changing, nonregular and
 multiply-linked native files fall back. Attached remote-content projections
@@ -1579,10 +1578,8 @@ required before interpreting this candidate as a speedup.
 
 ## Same-OPEN qualification experiment
 
-`PVISOR_VM_FS_SHARED_OPEN_QUALIFICATION=1` selects a default-off private Linux
-host experiment. Unset/`0` retains separate DATA and readonly-FLUSH classification;
-other values, including non-UTF-8, fail before Overlay filesystem creation.
-macOS validates the setting but retains its existing path. There is no new
+Production retains separate DATA and readonly-FLUSH classification.
+The shared qualification path is exercised only in Linux tests. There is no new
 guest capability, public API, wire field, handle field or snapshot field.
 
 Server still owns negotiated/request eligibility, including readonly flags,
@@ -1637,9 +1634,7 @@ profile-off timing remain required before a performance claim.
 
 ## 独占 upper 物理不存在缓存实验
 
-宿主 runner 可显式设置 `PVISOR_VM_FS_EXCLUSIVE_UPPER_ABSENCE_CACHE=1`；
-`0` 或未设置默认关闭。worker 在创建任何文件系统前严格校验 `0|1`，
-非法值（含非 UTF-8）拒绝启动。Overlay 仍要求 `LinuxComplete`；物理 upper
+产品不启用这项缓存。内部测试中的 Overlay 要求 `LinuxComplete`；物理 upper
 缓存不依赖 lower 不可变或 guest cache 协商，透明 rootfs 也可以使用。
 普通 passthrough 不启用。
 
@@ -1806,29 +1801,29 @@ guest 物理写入产生 MMIO exit。宿主映射保留 MAP_PRIVATE 的 COW 保�
 
 Linux 宿主的 Rust native guest 默认对启用 lower 数据缓存的 overlay 逐层检查：
 只有注册了 exact-root 固定版本的内容后端才取得逻辑数据租约。混合层和 live
-journal 不要求目录镜像，首次访问仍由 host OPEN 记录。只有 Linux 固件读取
-`PVISOR_VM_FS_LOGICAL_DATA_CACHE`，默认关闭，显式 `1` 请求逻辑对象实验，
-仍要求既有逻辑目录租约资格、无 journal/host 写缓存、guest 缓存开启及 DAX/guest WB 关闭。
+journal 不要求目录镜像，首次访问仍由 host OPEN 记录。Linux 固件只对具有稳定逻辑
+命名空间的根镜像投影自动请求逻辑对象，仍要求既有逻辑目录租约资格、无 journal/host
+写缓存、guest 缓存开启及 DAX/guest WB 关闭。
 复用既有独立lower-data inode协议，但key使用固定layer租约内backend对象ID
 与逻辑长度，不使用占位文件的native身份作为内容证明。OPEN仍做原授权、
 native FD形态核验，READ仍校验源内容；native与逻辑key不共用域，upper不能
 取得lower数据ID。未知backend、direct/write FD、旧peer保留普通路径。
-已协商会话拒绝capture，所有值只接受0/1。
+已协商会话拒绝 capture。
 
 Linux 宿主 RNGK 对显式声明各层的 fresh 镜像视图自动检查逻辑目录资格：
 要求 LinuxComplete、开启 guest 缓存、无 DAX、无写回、无 preimage/apply/baseline。
-Linux 固件需显式设置 `PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE=1`。每个物理
+Linux 固件自动检查符合上述条件的根镜像投影；仅 `test_utils` 构建可用
+`PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE=1` 对其他挂载请求租约检查。每个物理
 Mutable lower 必须持有 exact-root、可信固定 revision 的 backend lease，
 且注册表禁止覆盖该租约的父/子附件。物理 Immutable 的现有资格保持。
 该开关不修改 lower mutability、native 属性/数据缓存或 DAX 资格；启用的
 owner 拒绝 capture/restore。普通 live share、未声明稳定性的 backend 和
 live stage 不因此获得长期缓存。source/projection 的私有存储仍由调用方保活。
 
-符合上述会话条件的 Linux RNGK（允许 journal）或设置了
-`PVISOR_VM_FS_DIRECTORY_NAMES_CACHE=1` 的 Linux 固件为物理 lower 全部
 Overlay 通过 FUSE INIT 第 48 位与 Linux 固件协商由客体生成 `.` 和 `..`。
 这两项不进入宿主名称快照，不获取 LOOKUP 引用；原生透传目录不协商该标志。
 
+符合上述会话条件的 Linux RNGK（允许 journal）为物理 lower 全部
 Immutable 的 overlay 保留最近一个目录的名称/类型快照，供分页 READINDEX
 复用。缓存不含属性、授权或 lookup 引用，
 保留的名称数组、类型数组和路径按分配容量限制为约 4 MiB，超限不缓存。
@@ -1836,7 +1831,7 @@ Immutable 的 overlay 保留最近一个目录的名称/类型快照，供分页
 已经打开的目录仍持有各自 Arc 快照。capture/restore/destroy 经过同一屏障，
 缓存不序列化。
 
-在宿主 runner 启动前设置 `PVISOR_VM_GUEST_CACHE=0`，可整体关闭 guest
+产品按设备能力协商缓存。仅 `test_utils` 构建可设置 `PVISOR_VM_GUEST_CACHE=0`，整体关闭 guest
 目录元数据镜像和惰性只读 open；`1` 或未设置默认开启。该开关对所有
 virtio-fs attachment 生效，在设备构造时读取，非法值会导致启动失败。
 关闭时宿主不协商 `FUSE_PVISOR_META`，同一份已打补丁的固件回到普通
@@ -1925,7 +1920,7 @@ Linux x86_64 使用 `x86_64-unknown-linux-musl`；macOS 必须给宿主探针签
 不变的 Linux 根目录；探针写入独立临时 upper。设置 `PVISOR_FS_PROFILE=1`，
 分别运行 `baseline` 和 `warm`，可核对重复 1,000 次 open/stat/普通 seek
 没有增加宿主 OPEN/GETATTR/FLUSH/RELEASE 请求；这不是性能基准。
-固定其他设置后，也可分别设置 `PVISOR_VM_GUEST_CACHE=0/1` 运行同一个
+使用 `test_utils` 构建并固定其他设置后，可分别设置 `PVISOR_VM_GUEST_CACHE=0/1` 运行同一个
 `warm` 探针，核对关闭后 `READINDEX` 为零且普通 OPEN 等请求恢复。
 计时对比应关闭 profiling；上述请求统计用于确认两组实际走了不同路径。
 
@@ -1992,8 +1987,8 @@ without treating their changed names as a change to the captured workload.
 
 ## Linux 固件根镜像的增量写入
 
-宿主进程设置 `PVISOR_VM_FS_DELTA_PERCENT=50` 可启用实验路径。未设置或
-`0` 停止创建新增量，`1..=100` 表示触发补齐的覆盖百分比，非法值拒绝。
+产品不再创建新增量，但保留已有增量的重新打开路径。
+内部测试使用 `1..=100` 表示触发补齐的覆盖百分比。
 只有新建的 Linux 固件根设备、固定版本的 Image Pack、独占 upper/work
 以及默认访问策略可以使用。恢复快照、Rust guest WAL、挂载卷、DAX、
 带 preimage 或 apply 的工作区和启用宿主或 guest writeback 的实例不启用。
@@ -2024,8 +2019,7 @@ LSEEK、部分特殊打开标志以及可导出的快照要求先补齐。
 
 ## virtio-fs 并发与冻结契约
 
-宿主实验变量 `PVISOR_VM_FS_PREPARED_COPY_UP=1` 将 writable OPEN 的普通
-lower 文件复制准备移出 namespace 独占锁；未设置或 `0` 关闭，非法值拒绝。
+仅内部测试将 writable OPEN 的普通 lower 文件复制准备移出 namespace 独占锁。
 独立 mutation admission 串行化修改、capture 和 teardown，准备期间允许
 metadata/read-only OPEN；发布仍在原 namespace 写锁内验证 Core receipt、
 执行 scoped I/O fence 和原有权限/原像处理。receipt 取消完成后才释放 mutation
@@ -2087,8 +2081,8 @@ Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在�
 见[固件验证步骤](../../guest/firmware/README.md#linux-virtio-fs-notifications)和
 [Rust native 工程对照](../../benchmark/evidence/README.md#file-io)。
 
-**按队列进行 split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 未设置或为 `1` 时，
-符合条件的连接使用强制有界轮询；`auto` 显式选择自适应策略，`0` 关闭。
+**按队列进行 split-ring handoff。** 符合条件的连接自动使用有界轮询。仅 `test_utils`
+构建读取 `PVISOR_VM_FS_QUEUE_HANDOFF`：`1` 对应产品策略，`auto` 选择自适应策略，`0` 关闭。
 Linux x86_64/KVM 的可写、非托管、非 DAX
 passthrough `/dev/root` 在启用 read-to-ack、可用并行度大于一且初始 CPU
 亲和掩码包含至少两个可识别的不同物理核心时才提供私有 bit 20（auto）或 21（强制）。仅允许同核的
@@ -2104,7 +2098,7 @@ guest 才短暂轮询；宿主 worker 仅在该完成实际抑制 IRQ 时轮询�
 `PVISOR_FS_PROFILE=1` 分别记录命中和未命中的等待。连续两次
 未等到完成，接下来八个相邻请求退回普通路径；空闲间隔重置历史。
 写确认、缓存期限和 `fsync` 不变；时间窗口不是对宿主调度延迟的保证。
-强制轮询在稀疏请求或宿主争用时可能增加等待；可显式切换 `auto` 或 `0`。
+强制轮询在稀疏请求或宿主争用时可能增加等待。
 见[边界与复现](../../benchmark/evidence/README.md#queue-handoff)。
 
 OverlayFs 的普通 READ/不变更权限的 WRITE/FLUSH/FSYNC 直接在 handle map 和
@@ -2163,6 +2157,7 @@ Linux regular-file LOOKUP 和无 FH GETATTR 保留 Core 的 namespace、
 的叶子 O_PATH FD、native inode 插入与 forget。ROOT_ID 继续绑定初始化时
 的根 FD；目录、符号链接、其他类型、macOS、OPEN 和 FH GETATTR 保留
 原生路径，virtual metadata 的回复处理保持原有规则。
+每个 overlay 的目录引用缓存上限固定为 256 项，快照不保存这些引用。
 目录缓存用 `Arc` 持有原生 lookup 引用，借用者在缓存锁外执行 backing I/O；
 淘汰、失效和 clear 仅移除缓存所有权，最后一个借用者离开后才 forget。
 原生 inode 表在同一个 map 锁窗口内固定引用或仲裁插入，防止并发 lookup
@@ -2210,7 +2205,7 @@ staged OverlayFS 的新会话默认不协商 FUSE_WRITEBACK_CACHE；构造前设
 
 ### Host 大粒度写缓存基础
 
-`PVISOR_VM_FS_OBJECT_READ_BARRIERS=1` 是默认关闭的窄实验，非法值拒绝：
+以下对象级读取屏障仅用于内部测试，产品保留全局屏障：
 仅 host-writeback 会话的 READ 按被固定的原生 upper 对象等待已接收写入 cut，
 不同FD/硬链接共享对象身份；旧lower FD不等待upper写，但仍检查sticky错误。
 单FIFO worker及全局metadata/OPEN/FLUSH/FSYNC/RELEASE/capture屏障保持，
@@ -2232,7 +2227,7 @@ DAX 和恢复 guest-writeback 会话明确不支持。直接共享目录的 pass
 
 私有工程变量 `PVISOR_VM_FS_HOST_WRITEBACK_CONFIG` 接受严格 JSON object，
 未知/重复字段、错误类型与越界值在连接建立前拒绝；未设置使用上述默认值。
-字段为 `capacity_mib`（4–256）、`sessions`（1–4096）、`batch_kib`（4–4096，
+字段为 `capacity_mib`（4–256）、`tasks`（1–4096）、`batch_kib`（4–4096，
 不超过容量）、`chunks`（1–64）和 `delay_us`（0–50000）。单个大请求不为
 满足合批大小而拆分，单独执行；`chunks=1,delay_us=0` 是不合并的异步对照。
 资格检查在保留 File 的同一个 HandleLease 中查询固定 FD，不等待后台 native
@@ -2734,6 +2729,13 @@ The probes check address reporting, nonblocking connect with `epoll` and
 refusal, and zero emitted bytes on either virtio-net device.
 
 #### Shared-ring data path
+
+The builder captures `PVISOR_DIAG_NATIVE_DIRECT_INET` and its optional ring
+path together. A ring path alone does not reserve a memory window or block
+root or workspace WAL. With a route, `0` is a path, not a disable switch;
+unset the path for stream transport. Invalid routes or ring files fail startup.
+`VmConfiguration::can_attach_workspace_wal` checks the current VM profile
+before workspace preparation; `VmPlatform::has_workspace_wal` only checks the build.
 
 On Linux x86_64/KVM, set `PVISOR_DIAG_NATIVE_DIRECT_RING` in both paired VMMs
 to the same caller-owned, new zero-filled `memfd` (an absolute `/proc/<pid>/fd/<n>`

@@ -20,6 +20,9 @@ pub(crate) struct ExportArgs {
     /// Export this project-relative file or subtree. Repeatable.
     #[arg(long = "path", value_name = "PROJECT_RELATIVE", requires = "output")]
     paths: Vec<PathBuf>,
+    /// Copy the selected files as saved in VERSION, including unchanged files.
+    #[arg(long, requires = "selection", value_name = "VERSION")]
+    at: Option<String>,
     /// Explicitly select all retained project changes, not the whole rootfs.
     #[arg(long, requires = "output")]
     all: bool,
@@ -55,8 +58,13 @@ pub(crate) fn container(selector: &str, output: Option<PathBuf>) -> anyhow::Resu
     Ok(())
 }
 
-pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
+pub(crate) fn export(mut args: ExportArgs) -> anyhow::Result<()> {
+    super::stage_source::take_version(&mut args.selector, &mut args.at)?;
     if !args.all && args.paths.is_empty() {
+        anyhow::ensure!(
+            args.at.is_none(),
+            "workspace version export requires --path or --all and --output"
+        );
         let selector = args
             .selector
             .as_ref()
@@ -71,23 +79,25 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
         super::stage_source::MountHint::Unsupported("export"),
     )?;
     let target = (&source.record).into();
-    let response = SessionService::export(
-        &pvisor::session_service::ServiceContext {
-            expected_target: Some(&target),
-            ..Default::default()
+    let context = pvisor::session_service::ServiceContext {
+        expected_target: Some(&target),
+        ..Default::default()
+    };
+    let request = ExportRequest {
+        session: SessionSelection {
+            selector: Some(source.record.stage_dir()),
+            storage: args.storage,
         },
-        ExportRequest {
-            session: SessionSelection {
-                selector: Some(source.record.stage_dir()),
-                storage: args.storage,
-            },
-            output: args
-                .output
-                .ok_or_else(|| anyhow::anyhow!("project export requires --output"))?,
-            paths: args.paths,
-            all: args.all,
-        },
-    )?;
+        output: args
+            .output
+            .ok_or_else(|| anyhow::anyhow!("project export requires --output"))?,
+        paths: args.paths,
+        all: args.all,
+    };
+    let response = match &args.at {
+        Some(version) => SessionService::export_version(&context, request, version)?,
+        None => SessionService::export(&context, request)?,
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
@@ -111,6 +121,10 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
             response.entries.len(),
             response.deletions.len()
         );
+        if let Some(version) = response.workspace_version {
+            println!("Copied {version} into files/. The stage and project are unchanged.");
+            return Ok(());
+        }
         println!(
             "Nothing was automatically applied. Exported paths remain staged; environment changes were not accepted. This is not a complete patch or a rootfs archive."
         );

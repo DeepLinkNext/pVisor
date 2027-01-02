@@ -891,13 +891,11 @@ impl Store {
             ensure!(
                 cfg!(all(target_os = "linux", target_arch = "x86_64"))
                     && kernel == GuestKernel::RustNative
-                    && std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|v| v == "1")
-                    && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|v| v == "tree")
                     && path.is_absolute()
                     && path.canonicalize()? == *path
                     && !path.starts_with(self.root.canonicalize()?)
                     && !self.root.canonicalize()?.starts_with(path),
-                "fork redo requires Linux x86-64, Rust root WAL, tree sync and a canonical archive outside the store"
+                "fork redo requires Linux x86-64, Rust root WAL and a canonical archive outside the store"
             );
         }
         ensure!(

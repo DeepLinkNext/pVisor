@@ -30,9 +30,13 @@ pub mod paths;
 pub mod policy;
 #[cfg(test)]
 mod tests;
+pub(crate) mod versions;
 mod views;
 pub use capture::require_execution;
 pub use capture::{CaptureRequest, CaptureResponse};
+pub use versions::{WorkspaceScan, WorkspaceStorage};
+#[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+pub use versions::{WorkspaceVersion, WorkspaceVersions};
 
 pub(crate) use lifecycle::preserve_apply_target;
 pub use lifecycle::{RestoredExecution, ResumeRequest, ResumeResponse};

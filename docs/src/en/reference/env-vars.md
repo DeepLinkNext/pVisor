@@ -13,6 +13,13 @@ The task prints its Session ID through the retained `PVISOR_RUN_ID` variable. Fo
 
 ## Common host settings
 
+`PVISOR_GUEST_KERNEL=linux` selects Linux firmware; `rust-native` selects RNGK.
+Ordinary Linux x86-64 image runs prefer a compatible embedded RNGK; a configured
+VM Session defaults to Linux. `PVISOR_STAGE_BACKEND=auto` (the default) selects
+WAL + LSM for eligible RNGK workspaces. Set `native` for a live host lower.
+For prepared rootfs launches, the [per-VM FLUSH setting](config.md#prepared-rootfs)
+replaces the old process-wide override.
+
 | Variable | Current behavior |
 | --- | --- |
 | `PVISOR_RUN_HOME` | Default task storage root; otherwise `~/.pvisor/runs`, or system temporary storage without HOME |
@@ -21,6 +28,7 @@ The task prints its Session ID through the retained `PVISOR_RUN_ID` variable. Fo
 | `PVISOR_GCS_ENDPOINT` | Host-side GCS API endpoint override for OpenDAL; HTTPS required outside loopback. Repositories still use `gs://BUCKET/PREFIX` |
 | `PVISOR_OCI_INSECURE_BLOB_HOSTS` | Comma-separated `host[:port]` allowlist for plain-HTTP OCI blob redirects; empty denies every plaintext redirect. HTTPS redirects need no entry |
 | `PVISOR_CACHE_SERVER` | Shared cache endpoint; `off` selects the local Image Pack pool; unset probes the per-user Unix socket, then uses the local pool if absent |
+| `PVISOR_CACHE_READ_ONLY` | Object repository read-only mode (`true`/`1` or `false`/`0`). Enabling it is incompatible with the writable local pool selected by `PVISOR_CACHE_SERVER=off` without a repository. |
 | `PVISOR_CACHE_TOKEN` | Shared secret for TCP cache endpoints, at least 16 bytes; do not pass it to agents with `--pass-env` |
 | `PVISOR_BIN` | Obsolete Python-launcher override; installed native scripts do not read it. Invoke the binary path directly or select it through `PATH` |
 | `XDG_CONFIG_HOME` | User-policy root, default `~/.config` |
@@ -55,7 +63,7 @@ The following private Host-side diagnostic selectors affect the guest kernel com
 | `PVISOR_DIAG_WATCHDOG_IDLE_DEFER` | `1` | `pvisor_watchdog_defer=0` or `1` |
 | `PVISOR_DIAG_GUEST_PSI` | No override; retain the kernel default | Add `psi=0` or `1` when set |
 
-`PVISOR_VM_FS_WRITEBACK` controls guest writeback. New staged VM sessions default to off; `1` explicitly requests it and `0` disables it. Restored sessions without an override preserve their negotiated mode; explicit `0` rejects a writeback-enabled snapshot. It is mutually exclusive with the host write cache below. Validation covers Linux x86_64/KVM, without extending that evidence to macOS.
+`PVISOR_VM_FS_WRITEBACK` controls guest writeback. Unset keeps new staged VM sessions off and preserves the negotiated mode on restore. Use `1`, `true` or `on` to request writeback, or `0`, `false` or `off` to disable it. Explicit disable rejects a writeback-enabled snapshot. Values are case-sensitive; empty, non-UTF-8 and other invalid values now fail configuration. Guest and host writeback are mutually exclusive. Validation covers Linux x86_64/KVM, not macOS.
 
 The firmware negotiates bit 42 and applies pressure using actual dirty pages and temporary FUSE WRITE pages, without accumulating user write bytes. Each connection/BDI has a soft pressure target of one eighth of actual kernel RAM, clamped to 16–256 MiB, and retains at most 256 handle leases. Submission and completion use separate queues. Clean pagecache is outside this target; independent rootfs/workspace BDIs can each have a target, while Linux global dirty/reclaim rules still constrain the total. The native BDI separately attempts a 16 MiB minimum reservation, warning on failure; it is not a fixed-byte guarantee.
 
@@ -67,7 +75,7 @@ Read `/sys/module/fuse/parameters/pvisor_wb_budget_bytes` inside the guest to in
 
 `PVISOR_VM_FS_HOST_WRITEBACK` enables an experimental host write cache, disabled by default: unset or `0` disables it, `1` enables it, and other values are rejected. It currently requires Linux staged virtio-fs, guest writeback disabled and DAX disabled. Each connection allows 64 MiB of payload and 1024 outstanding items; adjacent contiguous writes batch up to 1 MiB or 10 ms. Explicit synchronization and exit still observe background errors. Complete Agent IOCP and automatic offload remain pending. See [EXP-003](../design/experimental/agent-io-completion/index.md#host-write-buffer) for scope and synchronization contracts.
 
-`PVISOR_VM_FS_HOST_WRITEBACK_CONFIG` is a private engineering JSON control accepting five fields: `capacity_mib` is 4–256, `sessions` 1–4096, `batch_kib` 4–4096 and no larger than capacity, `chunks` 1–64, and `delay_us` 0–50000. Unset preserves the defaults above; unknown or duplicate fields, incorrect types and out-of-range values are rejected. Frontend qualification does not acquire the native write-I/O lock, while the worker rechecks eligibility and synchronization barriers report errors. These are not stable product settings. See the [filesystem I/O experiments](../lab-notes/filesystem-io-performance-analysis.md) for curves and scope.
+`PVISOR_VM_FS_HOST_WRITEBACK_CONFIG` is a private engineering JSON control accepting five fields: `capacity_mib` is 4–256, `tasks` 1–4096, `batch_kib` 4–4096 and no larger than capacity, `chunks` 1–64, and `delay_us` 0–50000. Unset preserves the defaults above; unknown or duplicate fields, incorrect types and out-of-range values are rejected. Frontend qualification does not acquire the native write-I/O lock, while the worker rechecks eligibility and synchronization barriers report errors. These are not stable product settings. See the [filesystem I/O experiments](../lab-notes/filesystem-io-performance-analysis.md) for curves and scope.
 
 The following configure the guest kernel embedded **at build time** in Linux x86_64 musl and macOS ARM64 product builds:
 

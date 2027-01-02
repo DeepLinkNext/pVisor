@@ -32,6 +32,8 @@ type Result<T> = std::result::Result<T, VsockConfigError>;
 /// from vsock related requests.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VsockDeviceConfig {
+    /// The direct IPv4 port carries control only when its ring is installed.
+    pub direct_ring: bool,
     /// ID of the vsock device.
     pub vsock_id: String,
     /// A 32-bit Context Identifier (CID) used to identify the guest.
@@ -85,13 +87,15 @@ impl VsockBuilder {
 
     /// Creates a Vsock device from a VsockDeviceConfig.
     pub fn create_vsock(cfg: VsockDeviceConfig) -> Result<Vsock> {
-        Vsock::new(
+        let mut vsock = Vsock::new(
             u64::from(cfg.guest_cid),
             cfg.host_port_map,
             cfg.unix_ipc_port_map,
             cfg.tsi_flags,
         )
-        .map_err(VsockConfigError::CreateVsockDevice)
+        .map_err(VsockConfigError::CreateVsockDevice)?;
+        vsock.muxer.direct_ring = cfg.direct_ring;
+        Ok(vsock)
     }
 }
 
@@ -125,6 +129,7 @@ pub(crate) mod tests {
     pub(crate) fn default_config(_tmp_sock_file: &TempSockFile) -> VsockDeviceConfig {
         let vsock_dev_id = "vsock";
         VsockDeviceConfig {
+            direct_ring: false,
             vsock_id: vsock_dev_id.to_string(),
             guest_cid: 3,
             host_port_map: None,

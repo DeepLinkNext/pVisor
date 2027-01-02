@@ -469,7 +469,6 @@ def main():
     tag = "tb-verify:" + secrets.token_hex(10)
     with tempfile.TemporaryDirectory(dir=record, prefix="runtime-") as tmp:
         runtime = Path(tmp)
-        os.environ.pop("PVISOR_REQUIRE_ROOT_WAL", None)
         os.environ.update(
             PVISOR_DOCKER_HOME=str(runtime / "containers"),
             PVISOR_IMAGE_STORE=str(runtime / "images"),

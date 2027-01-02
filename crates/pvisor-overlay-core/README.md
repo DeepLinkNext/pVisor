@@ -21,6 +21,21 @@ caller owns the stage lease and must retain the observations from capture.
 New names record absence against that baseline, not the live host. Reject a
 partial projection; only the runtime can seal the result and authorize review.
 The native preimage, seal and Apply protocols are unchanged.
+`apply::proposal_satisfied` is a read-only comparison of individual leaf
+results, not authority to write or skip conflict checks. `project_origin`
+follows verified pack parents to the original full project baseline.
+`LsmStage::published_view` replays only through an acknowledged receipt in
+a segmented WAL. The index lives in private scratch space. The caller must
+keep published files stable; later appends need not pause. It neither obtains
+the writer lease nor recovers an incomplete tail. `stage::freeze_observations`
+copies the synced baseline under exclusive ownership before launch, not from
+a concurrently modified journal.
+`LsmStage::export_workspace` copies a verified packed origin and a selected
+delta chain into independent storage. The owner transfers the sealed first
+observations with `stage::export_observations` and `stage::inherit_observations`.
+`export_workspace_views` copies multiple selected roots over one shared
+baseline, without exporting unrelated intermediate states.
+`project_upper` merges inherited and child deltas in order against that origin.
 Plain `Put` and selected-path `capture` record file contents, not inode
 attributes. `Put` replaces one name rather than writing through a hard link.
 `capture_upper_on` retains native attributes for staged regular files.
@@ -608,7 +623,8 @@ path exceeds 256 components (bounding parent identity storage too). First misses
 collect complete parent identities; this can cost more than an uncached shallow
 stat. No kernel TTL, KEEP_CACHE or content caching policy changes are made.
 
-For same-artifact/same-input A/B, keep the immutable declarations identical and
+Production builds cache eligible immutable lowers automatically. For same-artifact
+A/B, build with `pvisor-overlay-core/test_utils`, keep the declarations identical and
 set `PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE=1` in the serving host process before
 Core construction for the uncached control. Unset it for caching. This only
 disables optimization, not the caller's contract. `PVISOR_FS_PROFILE=1` emits
@@ -636,6 +652,10 @@ requires final cumulative records for the entire registered set and all expected
 component families. A missing instance is unknown work, never a zero request count.
 Legacy logs without registration remain partial evidence. Disabled profiles and
 explicit in-memory test profiles emit no registration.
+The VM console may share a nonblocking stderr pipe. Profile writes resume
+from the unwritten suffix under backpressure, with a 250 ms retry budget per
+record. An unavailable sink can leave incomplete diagnostics, not a worker
+panic. The synchronous phase ioctl reports a failed write to its caller.
 The [owned-lower host FUSE experiment](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/IMMUTABLE_LOWER_CACHE_REPORT.md)
 records same-contract cache-off/on engineering measurements; it does not establish
 OCI/VM performance or review-journal costs.

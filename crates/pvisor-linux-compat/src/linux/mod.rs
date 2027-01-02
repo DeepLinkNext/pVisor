@@ -406,14 +406,11 @@ fn collect(
     if staged {
         prepare_staged_root(root.path(), cases)?;
         cmd.arg("--stage-workspace").arg(stage.path());
-        cmd.env(
-            if target == Target::LinuxFw {
-                "PVISOR_VM_FS_WRITEBACK"
-            } else {
-                "PVISOR_REQUIRE_ROOT_WAL"
-            },
-            "1",
-        );
+        if target == Target::LinuxFw {
+            cmd.env("PVISOR_VM_FS_WRITEBACK", "1");
+        } else {
+            cmd.arg("--require-root-wal");
+        }
     }
     if target == Target::LinuxFw {
         cmd.env("PVISOR_GUEST_KERNEL", "linux")

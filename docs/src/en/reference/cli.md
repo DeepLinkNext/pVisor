@@ -1001,6 +1001,114 @@ the name with one confirmation. Enter cancels both. Exported copies and applied
 files remain. If release fails after discard, check `pvisor ps -a --no-trunc`
 before retrying plain `rm` by ID. This shortcut does not remove image containers.
 
+## Recover files from a saved workspace {#workspace-versions}
+
+On Linux x86-64 with RNGK, use the container name for a staged
+bind or the stage path for a configured VM. `status` and `review` report
+the recorded storage choice. `history` lists confirmed WAL + LSM versions
+or explains why native staging was used. For multiple staged binds, select
+one with `history NAME --mount /work`. Older stages without a catalog cannot
+provide versions.
+
+`pvisor doctor --workspace .` reports file counts, logical size, and up to
+five large top-level paths. A partial scan gives lower bounds. Exit 1 means
+the source check failed. For one OCI `:stage` bind, add `run --versioned` to
+refuse fallback before the workload starts. The image and VM still need to qualify.
+
+While the container runs, wait for the tool to finish and pause other writers.
+Independent guest execs sync before reporting exit. Within one long-running
+agent, run `/dev/pvisor-save tested` inside the guest to request `edit@guest-tested`,
+or use the following host commands. The reserved `guest-` prefix identifies
+guest requests; names are not test evidence. A name cannot be moved.
+
+```bash
+pvisor history pin edit stable
+pvisor status edit
+pvisor history edit
+pvisor review edit@stable --diff
+```
+
+`history pin edit stable` publishes first when running and selects the latest
+version when stopped. `pvisor history pin edit@2 tested` and `history pin edit@latest tested`
+pin existing versions without syncing. Pin a guest label explicitly with
+`pvisor history pin edit@guest-tested verified`. Guest labels alone are temporary.
+Use a full ID for a container named `pin` or `unpin`.
+Live queries show acknowledged versions only. Offline access requires confirmed exit.
+Inspect, export and writeback still require a stopped source.
+
+`v1` is the imported project. Subsequent versions represent distinct saved
+states, **not every write**. IDs are local to this execution; check the list
+first. If it includes `v2` and `app.txt` exists there:
+
+```bash
+pvisor history edit
+pvisor review edit@2 --diff
+pvisor review edit@1..2 --diff
+pvisor inspect --files edit@2 -- cat app.txt
+pvisor export edit@2 --path app.txt --output ./recovered
+```
+
+`edit@2` and `edit@v2` select the same version as `edit --at v2`.
+`@initial` and `@latest` select the first and last saved states. Use
+`last@2` or `./stage@2` for a task. If a literal path exists at the same
+address, use the unambiguous source and `--at` instead. Review compares
+with the original project, including edits inherited from a parent. For a
+branch, `review retry@1` can therefore include changes even if the child
+only ran tests. Use `review retry@initial..latest` for the child's own edits.
+Explicit ranges and `--from`/`--to` compare the selected endpoints.
+The read-only inspection mount requires
+Linux FUSE and a tree without symlinks or special files. Export copies the
+selected regular files to `recovered/files/`, even if unchanged, and records
+the version in `manifest.json`. `--all` with `--at` selects the entire saved
+project. Symlinks and special files in the selection are refused. The output
+directory must be new and outside the project and stage.
+
+These commands do not restore processes or write back to the project. Use
+`history edit --applied` (or `review edit --history`) for Apply batches.
+When a previous version writeback still matches a current proposal, ordinary
+review separates verified matching paths from pending edits. This display
+does not change the stage, rebase the project or bypass Apply conflict checks.
+`history edit --pinned` suggests commands for pinned names only. Drop preserves
+pins and lists the names to release before removal.
+To accept a saved version before applying the current proposal, preview
+`pvisor apply edit@stable --all --dry-run --diff`, then use the printed
+approval command or `pvisor apply edit@stable --interactive`. Historical Apply
+checks the original project for conflicts and leaves the current proposal
+intact. It does not support `--rootfs` or version ranges. Partial Apply leaves the saved views
+unchanged. **Full Apply and Drop clear unpinned versions**. Host pins and the
+comparison baseline remain readable, with the original version numbers.
+`pvisor history edit --pinned` lists pins; `pvisor history unpin edit@stable`
+releases a name. After cleanup the last unpin releases the retained archive.
+Unpin before restarting or removing the container. Pin updates copy the selected
+views and baseline, so allow extra disk space. For automation use `history --json` and
+`review --at v2 --json` with the same source.
+
+### Continue from a saved OCI workspace {#version-exec}
+
+For a running or stopped standalone image with one WAL-backed `:stage` mount,
+run a new command **before applying the current proposal**. For example, with a script at `/work/test.sh`:
+
+```bash
+pvisor exec --name retry edit@2 /bin/sh /work/test.sh
+pvisor history retry
+pvisor review retry --diff
+pvisor apply retry --all --dry-run
+```
+
+Unlike `exec edit`, which needs a live container, `exec edit@2` creates a
+fresh offline VM. Omit `--name` for an automatic name on stderr. Use `-it`
+for a shell. The child uses the pinned image, user and working directory;
+it does not resume processes, rootfs edits, network connections or parent
+environment overrides. Extra mounts, Compose, configured VM tasks and exec
+overrides are not supported. Never run untrusted scripts via `inspect --files`:
+its command runs on the host.
+
+The child independently retains the selected files as its `v1`. Review and
+Apply still compare the complete proposal against the original project, not
+an export directory. Removing the parent does not remove the child's files.
+The child is single-use; run `exec retry@latest` with another command to
+continue. A changed project may block Apply.
+
 <span id="session-checkpoint-management"></span>
 
 ## Task checkpoint management {#task-checkpoints}
@@ -1680,13 +1788,13 @@ Apply protection on ordinary directories, OCI or lazy projections does not
 grant this physical ownership.
 
 On Linux x86_64, a fresh native launch with an authenticated prepared rootfs
-automatically requests read-only FLUSH elimination for that native child when
-the host environment omits `PVISOR_VM_FS_READONLY_FLUSH_ELISION`; an explicit
-`0` preserves the original behavior. The guest must negotiate support, and only
+automatically requests read-only FLUSH elimination for that VM. Set
+`preserve_readonly_flush = true` in `[vm]` to keep the original behavior.
+The guest must negotiate support, and only
 eligible local Immutable read-only fds skip backend FLUSH. Older guests and
 ineligible fds retain the original FLUSH. SDK calls without a selected and
 authenticated prepared rootfs (including calls supplying only a `with_rootfs_base`
-owner), and macOS retain their previous behavior when the variable is absent. This
+owner), and macOS retain their previous behavior. This
 FLUSH default does not enable negative caching, WB or DAX.
 
 #### Use a sealed workspace {#prepared-workspace}
@@ -1728,7 +1836,7 @@ backing/control paths. External store edits are unsupported. This entry inherits
 the [scoped prepared-rootfs read-only FLUSH default](#prepared-rootfs).
 Linux-hosted Rust native guests reuse eligible immutable lower file data even
 without sealing the whole workspace. This does not enable negative caching, WB or DAX. Set
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0` to preserve the original FLUSH.
+`vm.preserve_readonly_flush = true` to preserve the original FLUSH.
 
 ## Run project discovery {#run-项目发现}
 

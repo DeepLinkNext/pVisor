@@ -9,28 +9,19 @@ pub(crate) mod fs {
     use crate::devices::virtio::fs::write_buffer::WriteBufferOptions;
 
     pub(crate) const WORKERS: &str = "PVISOR_VM_FS_WORKERS";
-    pub(crate) const QUEUE_HANDOFF: &str = "PVISOR_VM_FS_QUEUE_HANDOFF";
-    pub(crate) const ADAPTIVE_METADATA: &str = "PVISOR_VM_FS_ADAPTIVE_METADATA";
-    pub(crate) const CACHE_EXPERIMENT: &str = "PVISOR_VM_CACHE_EXPERIMENT";
-    pub(crate) const GUEST_CACHE: &str = "PVISOR_VM_GUEST_CACHE";
     pub(crate) const HOST_WRITEBACK: &str = "PVISOR_VM_FS_HOST_WRITEBACK";
     pub(crate) const HOST_WRITEBACK_CONFIG: &str = "PVISOR_VM_FS_HOST_WRITEBACK_CONFIG";
-    pub(crate) const DIRECTORY_CACHE_CAPACITY: &str = "PVISOR_VM_FS_DIRECTORY_CACHE_CAPACITY";
-    pub(crate) const EXCLUSIVE_UPPER_ABSENCE_CACHE: &str =
-        "PVISOR_VM_FS_EXCLUSIVE_UPPER_ABSENCE_CACHE";
-    pub(crate) const READONLY_FLUSH_ELISION: &str = "PVISOR_VM_FS_READONLY_FLUSH_ELISION";
-    pub(crate) const LOWER_DATA_CACHE: &str = "PVISOR_VM_FS_LOWER_DATA_CACHE";
-    pub(crate) const NEGATIVE_ENTRY_CACHE: &str = "PVISOR_VM_FS_NEGATIVE_ENTRY_CACHE";
     pub(crate) const WRITEBACK: &str = "PVISOR_VM_FS_WRITEBACK";
-    pub(crate) const SHARED_OPEN_QUALIFICATION: &str = "PVISOR_VM_FS_SHARED_OPEN_QUALIFICATION";
-    pub(crate) const DIRECTORY_NAMES_CACHE: &str = "PVISOR_VM_FS_DIRECTORY_NAMES_CACHE";
-    pub(crate) const PREPARED_COPY_UP: &str = "PVISOR_VM_FS_PREPARED_COPY_UP";
-    pub(crate) const DELTA_PERCENT: &str = "PVISOR_VM_FS_DELTA_PERCENT";
-    pub(crate) const OBJECT_READ_BARRIERS: &str = "PVISOR_VM_FS_OBJECT_READ_BARRIERS";
+
+    // Hardware probes compare negotiated features on the same guest.
+    #[cfg(any(test, feature = "test_utils"))]
+    pub(crate) const QUEUE_HANDOFF: &str = "PVISOR_VM_FS_QUEUE_HANDOFF";
+    #[cfg(any(test, feature = "test_utils"))]
+    pub(crate) const ADAPTIVE_METADATA: &str = "PVISOR_VM_FS_ADAPTIVE_METADATA";
+    #[cfg(any(test, feature = "test_utils"))]
+    pub(crate) const GUEST_CACHE: &str = "PVISOR_VM_GUEST_CACHE";
+    #[cfg(any(test, feature = "test_utils"))]
     pub(crate) const LOGICAL_DIRECTORY_CACHE: &str = "PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE";
-    pub(crate) const LOGICAL_DATA_CACHE: &str = "PVISOR_VM_FS_LOGICAL_DATA_CACHE";
-    pub(crate) const DEFAULT_DIRECTORY_CACHE_CAPACITY: usize = 256;
-    pub(crate) const MAX_DIRECTORY_CACHE_CAPACITY: usize = 4096;
 
     #[derive(Debug, Clone, Copy, Eq, PartialEq)]
     pub(crate) enum QueueHandoff {
@@ -39,6 +30,7 @@ pub(crate) mod fs {
         Forced,
     }
 
+    #[cfg(any(test, feature = "test_utils"))]
     impl QueueHandoff {
         fn parse(setting: Option<&std::ffi::OsStr>) -> io::Result<Self> {
             match setting.map(OsStrExt::as_bytes) {
@@ -66,24 +58,17 @@ pub(crate) mod fs {
         NoDataObjects,
     }
 
-    // Firmware experiments have their own frozen A/B protocols. RNGK derives
-    // the corresponding choices from the attachment instead.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum CachePolicy {
         Native,
         NativeSnapshot,
         Firmware {
-            root_data: bool,
-            physical_data: bool,
-            logical_data: bool,
-            directory_names: bool,
             logical_directory: bool,
             readonly_flush: bool,
         },
     }
 
-    /// Captured once before publishing any device. Shared-open errors are deferred
-    /// until overlay construction; other backends do not consume that setting.
+    /// Captured once before publishing any device.
     pub(crate) struct FsProfile {
         #[cfg(feature = "test_utils")]
         pub(crate) test_device: TestDevice,
@@ -95,14 +80,7 @@ pub(crate) mod fs {
         pub(crate) guest_cache: bool,
         pub(crate) host_writeback: bool,
         pub(crate) host_writeback_config: HostWritebackConfig,
-        pub(crate) directory_cache_capacity: usize,
-        pub(crate) exclusive_upper_absence_cache: bool,
-        pub(crate) negative_entry_cache: bool,
-        pub(crate) prepared_copy_up: bool,
-        pub(crate) delta_percent: u8,
-        pub(crate) object_read_barriers: bool,
-        pub(crate) writeback: Option<String>,
-        pub(crate) shared_open: io::Result<bool>,
+        pub(crate) writeback: Option<bool>,
     }
 
     impl FsProfile {
@@ -110,12 +88,20 @@ pub(crate) mod fs {
             !matches!(self.cache, CachePolicy::Firmware { .. })
         }
 
-        pub(crate) fn for_session(mut self, snapshot: bool, vcpus: Option<u8>) -> Self {
+        pub(crate) fn for_session(
+            mut self,
+            snapshot: bool,
+            vcpus: Option<u8>,
+            local_flush: bool,
+        ) -> Self {
             if !self.native() || (snapshot && vcpus != Some(1)) {
                 self.queue_handoff = QueueHandoff::Off;
             }
             if snapshot && self.native() {
                 self.cache = CachePolicy::NativeSnapshot;
+            }
+            if let CachePolicy::Firmware { readonly_flush, .. } = &mut self.cache {
+                *readonly_flush = local_flush && !snapshot;
             }
             self
         }
@@ -143,37 +129,16 @@ pub(crate) mod fs {
             let cache = if rust_native_guest {
                 CachePolicy::Native
             } else {
-                let root = get(CACHE_EXPERIMENT)
-                    .map(|v| {
-                        v.into_string().map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("{CACHE_EXPERIMENT} must be UTF-8"),
-                            )
-                        })
-                    })
-                    .transpose()?;
                 CachePolicy::Firmware {
-                    root_data: root_data_cache_enabled("/dev/root", root.as_deref())?,
-                    physical_data: boolean(
-                        get(LOWER_DATA_CACHE).as_deref(),
-                        LOWER_DATA_CACHE,
-                        false,
-                    )?,
-                    logical_data: boolean(
-                        get(LOGICAL_DATA_CACHE).as_deref(),
-                        LOGICAL_DATA_CACHE,
-                        false,
-                    )?,
-                    directory_names: directory_names_cache_enabled(
-                        get(DIRECTORY_NAMES_CACHE).as_deref(),
-                    )?,
-                    logical_directory: logical_directory_cache_enabled(
+                    #[cfg(any(test, feature = "test_utils"))]
+                    logical_directory: boolean(
                         get(LOGICAL_DIRECTORY_CACHE).as_deref(),
+                        LOGICAL_DIRECTORY_CACHE,
+                        false,
                     )?,
-                    readonly_flush: readonly_flush_elision_enabled(
-                        get(READONLY_FLUSH_ELISION).as_deref(),
-                    )?,
+                    #[cfg(not(any(test, feature = "test_utils")))]
+                    logical_directory: false,
+                    readonly_flush: false,
                 }
             };
             Ok(Self {
@@ -201,64 +166,38 @@ pub(crate) mod fs {
                 trace_root: rust_native_guest
                     && get("PVISOR_RNGK_FS_TRACE").is_some_and(|v| v == "1"),
                 workers,
+                #[cfg(any(test, feature = "test_utils"))]
                 queue_handoff: QueueHandoff::parse(get(QUEUE_HANDOFF).as_deref())?,
+                #[cfg(not(any(test, feature = "test_utils")))]
+                queue_handoff: QueueHandoff::Forced,
+                #[cfg(any(test, feature = "test_utils"))]
                 adaptive_metadata: boolean(
                     get(ADAPTIVE_METADATA).as_deref(),
                     ADAPTIVE_METADATA,
                     false,
                 )?,
-                guest_cache: guest_cache_enabled(get(GUEST_CACHE).as_deref())?,
+                #[cfg(not(any(test, feature = "test_utils")))]
+                adaptive_metadata: false,
+                #[cfg(any(test, feature = "test_utils"))]
+                guest_cache: boolean(get(GUEST_CACHE).as_deref(), GUEST_CACHE, true)?,
+                #[cfg(not(any(test, feature = "test_utils")))]
+                guest_cache: true,
                 host_writeback: host_writeback_enabled(get(HOST_WRITEBACK).as_deref())?,
                 host_writeback_config: host_writeback_config(
                     get(HOST_WRITEBACK_CONFIG).as_deref(),
                 )?,
-                directory_cache_capacity: directory_cache_capacity(
-                    get(DIRECTORY_CACHE_CAPACITY).as_deref(),
-                )?,
-                exclusive_upper_absence_cache: exclusive_upper_absence_cache_enabled(
-                    get(EXCLUSIVE_UPPER_ABSENCE_CACHE).as_deref(),
-                )?,
-                negative_entry_cache: negative_entry_cache_enabled(
-                    get(NEGATIVE_ENTRY_CACHE).as_deref(),
-                )?,
-                prepared_copy_up: prepared_copy_up_enabled(get(PREPARED_COPY_UP).as_deref())?,
-                delta_percent: match get(DELTA_PERCENT) {
-                    None => 0,
-                    Some(raw) => raw
-                        .to_str()
-                        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
-                        .and_then(|v| v.parse::<u8>().ok())
-                        .filter(|&v| v <= 100)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("{DELTA_PERCENT} must be an integer in 0..=100"),
-                            )
-                        })?,
-                },
-                object_read_barriers: object_read_barriers_enabled(
-                    get(OBJECT_READ_BARRIERS).as_deref(),
-                )?,
-                // Preserve env::var(...).ok(): non-Unicode is unset, all other
-                // strings (including empty/invalid) remain the explicit third state.
-                writeback: get(WRITEBACK).and_then(|v| v.into_string().ok()),
-                shared_open: shared_open_qualification_enabled(
-                    get(SHARED_OPEN_QUALIFICATION).as_deref(),
-                )
-                .map(|enabled| enabled && cfg!(target_os = "linux")),
+                writeback: get(WRITEBACK).as_deref().map(guest_writeback).transpose()?,
             })
         }
     }
 
-    pub(crate) fn root_data_cache_enabled(tag: &str, setting: Option<&str>) -> io::Result<bool> {
-        match setting {
-            None | Some("root-data") => Ok(tag == "/dev/root"),
-            Some("off") => Ok(false),
-            Some(_) => Err(io::Error::new(
+    pub(crate) fn guest_writeback(value: &std::ffi::OsStr) -> io::Result<bool> {
+        match value.as_bytes() {
+            b"0" | b"false" | b"off" => Ok(false),
+            b"1" | b"true" | b"on" => Ok(true),
+            _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "{CACHE_EXPERIMENT} supports root-data or off; metadata and no-open modes are not integrated"
-                ),
+                format!("{WRITEBACK} must be 0/1, false/true or off/on"),
             )),
         }
     }
@@ -275,39 +214,9 @@ pub(crate) mod fs {
         }
     }
 
-    macro_rules! boolean_parser {
-        ($function:ident, $name:ident, $default:expr) => {
-            pub(crate) fn $function(setting: Option<&std::ffi::OsStr>) -> io::Result<bool> {
-                boolean(setting, $name, $default)
-            }
-        };
+    pub(crate) fn host_writeback_enabled(setting: Option<&std::ffi::OsStr>) -> io::Result<bool> {
+        boolean(setting, HOST_WRITEBACK, false)
     }
-    boolean_parser!(guest_cache_enabled, GUEST_CACHE, true);
-    boolean_parser!(host_writeback_enabled, HOST_WRITEBACK, false);
-    boolean_parser!(
-        exclusive_upper_absence_cache_enabled,
-        EXCLUSIVE_UPPER_ABSENCE_CACHE,
-        false
-    );
-    boolean_parser!(
-        readonly_flush_elision_enabled,
-        READONLY_FLUSH_ELISION,
-        false
-    );
-    boolean_parser!(negative_entry_cache_enabled, NEGATIVE_ENTRY_CACHE, false);
-    boolean_parser!(directory_names_cache_enabled, DIRECTORY_NAMES_CACHE, false);
-    boolean_parser!(prepared_copy_up_enabled, PREPARED_COPY_UP, false);
-    boolean_parser!(object_read_barriers_enabled, OBJECT_READ_BARRIERS, false);
-    boolean_parser!(
-        logical_directory_cache_enabled,
-        LOGICAL_DIRECTORY_CACHE,
-        false
-    );
-    boolean_parser!(
-        shared_open_qualification_enabled,
-        SHARED_OPEN_QUALIFICATION,
-        false
-    );
 
     /// Private engineering values; never serialized into snapshots.
     #[derive(Debug, serde::Deserialize)]
@@ -380,43 +289,9 @@ pub(crate) mod fs {
         Ok(config)
     }
 
-    pub(crate) fn directory_cache_capacity(setting: Option<&std::ffi::OsStr>) -> io::Result<usize> {
-        let Some(setting) = setting else {
-            return Ok(DEFAULT_DIRECTORY_CACHE_CAPACITY);
-        };
-        setting
-            .to_str()
-            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|capacity| (1..=MAX_DIRECTORY_CACHE_CAPACITY).contains(capacity))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "{DIRECTORY_CACHE_CAPACITY} must be an ASCII decimal integer from 1 to 4096"
-                    ),
-                )
-            })
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[rstest::rstest]
-        #[case::unset(None, Some(0))]
-        #[case::disabled(Some("0"), Some(0))]
-        #[case::first(Some("1"), Some(1))]
-        #[case::full(Some("100"), Some(100))]
-        #[case::overflow(Some("101"), None)]
-        #[case::signed(Some("+5"), None)]
-        #[case::empty(Some(""), None)]
-        fn image_delta_percent(#[case] raw: Option<&str>, #[case] expected: Option<u8>) {
-            let profile = FsProfile::parse_for_guest(false, |key| {
-                raw.filter(|_| key == DELTA_PERCENT).map(Into::into)
-            });
-            assert_eq!(profile.ok().map(|p| p.delta_percent), expected);
-        }
 
         #[rstest::rstest]
         #[case::fresh(false, 4, CachePolicy::Native, QueueHandoff::Forced)]
@@ -429,22 +304,39 @@ pub(crate) mod fs {
             #[case] handoff: QueueHandoff,
         ) {
             let profile = FsProfile::parse_for_guest(true, |key| {
-                assert!(!matches!(
-                    key,
-                    CACHE_EXPERIMENT
-                        | LOWER_DATA_CACHE
-                        | LOGICAL_DATA_CACHE
-                        | DIRECTORY_NAMES_CACHE
-                        | LOGICAL_DIRECTORY_CACHE
-                        | READONLY_FLUSH_ELISION
-                ));
+                assert_ne!(key, LOGICAL_DIRECTORY_CACHE);
                 None
             })
             .unwrap()
-            .for_session(snapshot, Some(cpus));
+            .for_session(snapshot, Some(cpus), false);
             assert_eq!(profile.cache, cache);
             assert_eq!(profile.queue_handoff, handoff);
-            assert!(!profile.negative_entry_cache && !profile.exclusive_upper_absence_cache);
+        }
+
+        #[rstest::rstest]
+        #[case::ordinary(false, false, false, false)]
+        #[case::prepared(false, false, true, true)]
+        #[case::snapshot(false, true, true, false)]
+        #[case::rngk(true, false, true, false)]
+        fn local_flush_requires_fresh_firmware_and_a_request(
+            #[case] native: bool,
+            #[case] snapshot: bool,
+            #[case] requested: bool,
+            #[case] expected: bool,
+        ) {
+            let profile = FsProfile::parse_for_guest(native, |_| None)
+                .unwrap()
+                .for_session(snapshot, Some(1), requested);
+            assert_eq!(
+                matches!(
+                    profile.cache,
+                    CachePolicy::Firmware {
+                        readonly_flush: true,
+                        ..
+                    }
+                ),
+                expected
+            );
         }
 
         #[rstest::rstest]
@@ -452,6 +344,17 @@ pub(crate) mod fs {
         #[case::native(true)]
         fn negotiated_features_are_not_environment_inputs(#[case] native: bool) {
             let retired = [
+                "PVISOR_VM_FS_READONLY_FLUSH_ELISION",
+                "PVISOR_VM_CACHE_EXPERIMENT",
+                "PVISOR_VM_FS_LOWER_DATA_CACHE",
+                "PVISOR_VM_FS_LOGICAL_DATA_CACHE",
+                "PVISOR_VM_FS_DIRECTORY_NAMES_CACHE",
+                "PVISOR_VM_FS_NEGATIVE_ENTRY_CACHE",
+                "PVISOR_VM_FS_EXCLUSIVE_UPPER_ABSENCE_CACHE",
+                "PVISOR_VM_FS_PREPARED_COPY_UP",
+                "PVISOR_VM_FS_DELTA_PERCENT",
+                "PVISOR_VM_FS_OBJECT_READ_BARRIERS",
+                "PVISOR_VM_FS_SHARED_OPEN_QUALIFICATION",
                 "PVISOR_VM_FS_INLINE_METADATA",
                 "PVISOR_VM_FS_IRQ_READ_ACK",
                 "PVISOR_VM_FS_PRIVATE_DATA",

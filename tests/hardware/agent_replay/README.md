@@ -55,8 +55,8 @@ checkout. Command cleanup uses Linux child subreapers and a mounted /proc.
 ## What the comparison measures
 
 - Each backend gets a fresh instance with 2 CPUs, 8 GiB and networking
-  disabled. No host workspace is mounted. RNGK requires root WAL and uses
-  `PVISOR_WAL_SYNC=tree`. Reject a different initial commit, tree, image,
+  disabled. No host workspace is mounted. The initial guest receipt must
+  confirm root WAL for RNGK. Reject a different initial commit, tree, image,
   command sequence, environment digest or unexpected WAL mode.
 - Every command gets a new /bin/sh in /app as root. Files and background
   processes persist within the instance. Explicit sleeps in commands remain.

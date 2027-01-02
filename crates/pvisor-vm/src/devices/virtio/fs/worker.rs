@@ -5,6 +5,7 @@ use crossbeam_channel::Sender;
 
 use std::io;
 use std::os::fd::AsRawFd;
+#[cfg(test)]
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -24,7 +25,7 @@ use super::fuse::{InHeader, Opcode};
 use super::fuse::{InitInCompat, OpenIn, OutHeader, ReadIn};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
-use super::overlay::{Config as OverlayConfig, DirectorySource, LowerData, OverlayFs};
+use super::overlay::{Config as OverlayConfig, DirectorySource, OverlayFs};
 use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
@@ -33,12 +34,7 @@ use super::wire::reply_error;
 use crate::devices::virtio::{InterruptTransport, VirtioShmRegion};
 use crate::env::fs::FsProfile;
 #[cfg(test)]
-use crate::env::fs::{
-    directory_cache_capacity, directory_names_cache_enabled, exclusive_upper_absence_cache_enabled,
-    guest_cache_enabled, host_writeback_config, host_writeback_enabled,
-    logical_directory_cache_enabled, negative_entry_cache_enabled, object_read_barriers_enabled,
-    prepared_copy_up_enabled, readonly_flush_elision_enabled, root_data_cache_enabled,
-};
+use crate::env::fs::{host_writeback_config, host_writeback_enabled};
 use crate::vmm::vmm_config::fs::{DeferredOverlay, OverlaySource};
 
 mod scheduler;
@@ -628,75 +624,6 @@ impl Drop for RequestPool {
     }
 }
 
-#[cfg(test)]
-#[rstest::rstest]
-#[case::default(None, None, false)]
-#[case::disabled(Some("0"), None, false)]
-#[case::physical(Some("1"), Some("0"), false)]
-#[case::logical(Some("0"), Some("1"), true)]
-fn firmware_logical_data_control(
-    #[case] data: Option<&str>,
-    #[case] logical: Option<&str>,
-    #[case] expected: bool,
-) {
-    use crate::env::fs::{CachePolicy, LOGICAL_DATA_CACHE, LOWER_DATA_CACHE};
-    let profile = FsProfile::parse(|key| match key {
-        LOWER_DATA_CACHE => data.map(Into::into),
-        LOGICAL_DATA_CACHE => logical.map(Into::into),
-        _ => None,
-    })
-    .unwrap();
-    assert!(
-        matches!(profile.cache, CachePolicy::Firmware { logical_data, .. } if logical_data == expected)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn directory_names_cache_setting_defaults_off_and_is_strict() {
-    use std::ffi::OsStr;
-    assert!(!directory_names_cache_enabled(None).unwrap());
-    assert!(!directory_names_cache_enabled(Some(OsStr::new("0"))).unwrap());
-    assert!(directory_names_cache_enabled(Some(OsStr::new("1"))).unwrap());
-    for invalid in ["", "true", "2", " 1"] {
-        assert!(directory_names_cache_enabled(Some(OsStr::new(invalid))).is_err());
-    }
-    use std::os::unix::ffi::OsStrExt;
-    assert!(directory_names_cache_enabled(Some(OsStr::from_bytes(&[0xff]))).is_err());
-}
-
-#[cfg(test)]
-#[test]
-fn prepared_copy_up_setting_defaults_off_and_is_strict() {
-    use std::ffi::OsStr;
-    assert!(!prepared_copy_up_enabled(None).unwrap());
-    assert!(!prepared_copy_up_enabled(Some(OsStr::new("0"))).unwrap());
-    assert!(prepared_copy_up_enabled(Some(OsStr::new("1"))).unwrap());
-    for invalid in ["", "true", "2"] {
-        assert!(prepared_copy_up_enabled(Some(OsStr::new(invalid))).is_err());
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn logical_directory_cache_setting_defaults_off_and_is_strict() {
-    use std::ffi::OsStr;
-    assert!(!logical_directory_cache_enabled(None).unwrap());
-    assert!(!logical_directory_cache_enabled(Some(OsStr::new("0"))).unwrap());
-    assert!(logical_directory_cache_enabled(Some(OsStr::new("1"))).unwrap());
-    assert!(logical_directory_cache_enabled(Some(OsStr::new("true"))).is_err());
-}
-
-#[cfg(test)]
-#[test]
-fn object_read_barriers_setting_defaults_off_and_is_strict() {
-    use std::ffi::OsStr;
-    assert!(!object_read_barriers_enabled(None).unwrap());
-    assert!(!object_read_barriers_enabled(Some(OsStr::new("0"))).unwrap());
-    assert!(object_read_barriers_enabled(Some(OsStr::new("1"))).unwrap());
-    assert!(object_read_barriers_enabled(Some(OsStr::new("true"))).is_err());
-}
-
 pub(super) enum OverlayRole {
     Root,
     MappedImageLower(Arc<dyn pvisor_overlay_core::backend::ImageObjects>),
@@ -716,27 +643,21 @@ fn overlay_server(
     shared_memory: bool,
     virtual_entries: Vec<VirtualDirEntry>,
 ) -> io::Result<Box<OverlayServer>> {
-    let image_root = matches!(role, OverlayRole::Root) && !shared_memory;
-    let cache = config.cache_plan_for(
-        profile,
-        shared_memory,
-        matches!(role, OverlayRole::Root),
-    );
+    let root = matches!(role, OverlayRole::Root);
+    let cache = config.cache_plan_for(profile, shared_memory, root);
     let mut inner = OverlayFs::build_for_device(
         config,
         inode_alloc.clone(),
         restoring,
         profile,
-        image_root,
+        root && !shared_memory,
     )?;
     inner.configure_host_writeback_options(
         profile.host_writeback,
         shared_memory,
         profile.host_writeback_config.options()?,
     )?;
-    inner.configure_object_read_barriers(profile.object_read_barriers);
-    inner.configure_immutable_data_cache(cache.root_data && matches!(role, OverlayRole::Root));
-    inner.configure_directory_cache_capacity(profile.directory_cache_capacity)?;
+    inner.configure_immutable_data_cache(root);
     inner.configure_directory_names_cache(cache.names);
     match role {
         OverlayRole::MappedImageLower(objects) => inner.set_image_objects(objects),
@@ -748,37 +669,17 @@ fn overlay_server(
         }
         _ => {}
     }
-    inner.configure_prepared_copy_up(profile.prepared_copy_up);
     inner.configure_logical_directory_cache(
         cache.directory == DirectorySource::RequireLeases,
         restoring,
     )?;
-    inner.configure_logical_data_cache(
-        cache.lower == LowerData::Verified,
-        profile.native() && !restoring,
-    );
-    inner.configure_exclusive_upper_absence_cache(profile.exclusive_upper_absence_cache)?;
+    inner.configure_logical_data_cache(cache.verified_lower, profile.native() && !restoring);
     inner.configure_readonly_flush_elision(
         cache.readonly_flush,
         profile.guest_cache,
         shared_memory,
     )?;
-    inner.configure_lower_data_cache(
-        cache.lower != LowerData::Disabled,
-        profile.guest_cache,
-        shared_memory,
-    )?;
-    inner.configure_negative_entry_cache(
-        cache.negative_entries,
-        profile.guest_cache,
-        shared_memory,
-        virtual_entries
-            .iter()
-            .map(|entry| {
-                std::path::PathBuf::from(std::ffi::OsStr::from_bytes(entry.name.to_bytes()))
-            })
-            .collect(),
-    )?;
+    inner.configure_lower_data_cache(cache.verified_lower, profile.guest_cache, shared_memory)?;
     Ok(Box::new(Server::new(
         AugmentFs::new(inner, inode_alloc, virtual_entries),
         profile.guest_cache,
@@ -1265,44 +1166,44 @@ mod tests {
         assert!(matches!(
             defaults.cache,
             env::CachePolicy::Firmware {
-                root_data: true,
-                physical_data: false,
-                logical_data: false,
-                directory_names: false,
                 logical_directory: false,
                 readonly_flush: false,
             }
         ));
-        assert!(!defaults.host_writeback && !defaults.negative_entry_cache);
+        assert!(!defaults.host_writeback && !defaults.adaptive_metadata);
         assert_eq!(defaults.queue_handoff, env::QueueHandoff::Forced);
-        assert!(!defaults.prepared_copy_up);
-        assert!(!defaults.object_read_barriers);
         assert_eq!(defaults.writeback, None);
-        for value in ["0", "1", "", "false", "arbitrary"] {
+        for (value, expected) in [
+            ("0", false),
+            ("false", false),
+            ("off", false),
+            ("1", true),
+            ("true", true),
+            ("on", true),
+        ] {
             let profile =
                 FsProfile::parse(|key| (key == env::WRITEBACK).then(|| value.into())).unwrap();
-            assert_eq!(profile.writeback.as_deref(), Some(value));
+            assert_eq!(profile.writeback, Some(expected));
         }
-        let non_unicode =
-            FsProfile::parse(|key| (key == env::WRITEBACK).then(|| OsString::from_vec(vec![0xff])))
+        for value in [
+            "".into(),
+            "arbitrary".into(),
+            " 1".into(),
+            OsString::from_vec(vec![0xff]),
+        ] {
+            let error = FsProfile::parse(|key| (key == env::WRITEBACK).then(|| value.clone()))
+                .err()
                 .unwrap();
-        assert!(non_unicode.writeback.is_none());
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(env::WRITEBACK));
+        }
         for key in [
-            env::CACHE_EXPERIMENT,
+            env::ADAPTIVE_METADATA,
             env::GUEST_CACHE,
             env::QUEUE_HANDOFF,
             env::HOST_WRITEBACK,
             env::HOST_WRITEBACK_CONFIG,
-            env::DIRECTORY_CACHE_CAPACITY,
-            env::EXCLUSIVE_UPPER_ABSENCE_CACHE,
-            env::READONLY_FLUSH_ELISION,
-            env::LOWER_DATA_CACHE,
-            env::NEGATIVE_ENTRY_CACHE,
-            env::DIRECTORY_NAMES_CACHE,
-            env::PREPARED_COPY_UP,
-            env::OBJECT_READ_BARRIERS,
             env::LOGICAL_DIRECTORY_CACHE,
-            env::LOGICAL_DATA_CACHE,
         ] {
             assert!(
                 FsProfile::parse(|candidate| (candidate == key).then(|| "invalid".into())).is_err(),
@@ -1317,17 +1218,15 @@ mod tests {
     }
 
     #[test]
-    fn followup_profile_reads_each_setting_once_and_keeps_explicit_values() {
+    fn hardware_probe_controls_are_read_once() {
         for value in ["0", "1"] {
             let mut reads = std::collections::HashMap::new();
             let profile = FsProfile::parse(|key| {
                 *reads.entry(key.to_owned()).or_insert(0) += 1;
                 [
-                    env::DIRECTORY_NAMES_CACHE,
-                    env::PREPARED_COPY_UP,
-                    env::OBJECT_READ_BARRIERS,
+                    env::ADAPTIVE_METADATA,
+                    env::GUEST_CACHE,
                     env::LOGICAL_DIRECTORY_CACHE,
-                    env::LOGICAL_DATA_CACHE,
                 ]
                 .contains(&key)
                 .then(|| value.into())
@@ -1335,20 +1234,15 @@ mod tests {
             .unwrap();
             assert!(reads.values().all(|count| *count == 1));
             let env::CachePolicy::Firmware {
-                directory_names,
-                logical_directory,
-                logical_data,
-                ..
+                logical_directory, ..
             } = profile.cache
             else {
                 panic!("expected firmware cache policy");
             };
             for enabled in [
-                directory_names,
-                profile.prepared_copy_up,
-                profile.object_read_barriers,
+                profile.adaptive_metadata,
+                profile.guest_cache,
                 logical_directory,
-                logical_data,
             ] {
                 assert_eq!(enabled, value == "1");
             }
@@ -1405,14 +1299,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_shared_open_setting_does_not_reject_passthrough_or_null_worker() {
-        let profile = Arc::new(
-            FsProfile::parse(|key| {
-                (key == env::SHARED_OPEN_QUALIFICATION).then(|| "invalid".into())
-            })
-            .unwrap(),
-        );
-        assert!(profile.shared_open.is_err());
+    fn default_profile_accepts_passthrough_and_null_workers() {
+        let profile = Arc::new(FsProfile::parse(|_| None).unwrap());
         let root = tempfile::tempdir().unwrap();
         for passthrough_cfg in [
             None,
@@ -1491,166 +1379,20 @@ mod tests {
     }
 
     #[test]
-    fn negative_entry_cache_defaults_off_and_rejects_invalid_settings() {
-        use std::ffi::OsStr;
-        assert!(!negative_entry_cache_enabled(None).unwrap());
-        assert!(!negative_entry_cache_enabled(Some(OsStr::new("0"))).unwrap());
-        assert!(negative_entry_cache_enabled(Some(OsStr::new("1"))).unwrap());
-        for value in [b"".as_slice(), b"true", b"2", b" 1", b"1 ", b"\xff"] {
-            assert_eq!(
-                negative_entry_cache_enabled(Some(OsStr::from_bytes(value)))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
-    }
-
-    #[test]
-    fn firmware_lower_data_cache_requires_explicit_opt_in() {
+    fn hardware_probe_controls_reject_invalid_settings() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
-        let parse = |setting: Option<&OsStr>| {
-            FsProfile::parse(|key| {
-                setting
-                    .filter(|_| key == env::LOWER_DATA_CACHE)
-                    .map(OsStr::to_owned)
-            })
-            .map(|profile| {
-                matches!(
-                    profile.cache,
-                    env::CachePolicy::Firmware {
-                        physical_data: true,
-                        ..
-                    }
-                )
-            })
-        };
-        assert!(!parse(None).unwrap());
-        assert!(!parse(Some(OsStr::new("0"))).unwrap());
-        assert!(parse(Some(OsStr::new("1"))).unwrap());
-        for value in [b"".as_slice(), b"true", b"2", b" 1", b"1 ", b"\xff"] {
-            assert_eq!(
-                parse(Some(OsStr::from_bytes(value))).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
-    }
-
-    #[test]
-    fn readonly_flush_elision_defaults_off_and_rejects_invalid_settings() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        assert!(!readonly_flush_elision_enabled(None).unwrap());
-        assert!(!readonly_flush_elision_enabled(Some(OsStr::new("0"))).unwrap());
-        assert!(readonly_flush_elision_enabled(Some(OsStr::new("1"))).unwrap());
-        for invalid in ["", "false", "true", "2", " 1", "1 "] {
-            assert_eq!(
-                readonly_flush_elision_enabled(Some(OsStr::new(invalid)))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
-        assert_eq!(
-            readonly_flush_elision_enabled(Some(OsStr::from_bytes(b"\xff")))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn guest_cache_defaults_on_and_rejects_invalid_settings() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        assert!(guest_cache_enabled(None).unwrap());
-        assert!(guest_cache_enabled(Some(OsStr::new("1"))).unwrap());
-        assert!(!guest_cache_enabled(Some(OsStr::new("0"))).unwrap());
-        for invalid in [
-            OsStr::new(""),
-            OsStr::new("off"),
-            OsStr::from_bytes(b"\xff"),
+        for key in [
+            env::ADAPTIVE_METADATA,
+            env::GUEST_CACHE,
+            env::LOGICAL_DIRECTORY_CACHE,
         ] {
-            assert_eq!(
-                guest_cache_enabled(Some(invalid)).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput,
-            );
-        }
-    }
-
-    #[test]
-    fn exclusive_upper_absence_experiment_defaults_off_and_rejects_invalid_settings() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
-        assert!(!exclusive_upper_absence_cache_enabled(None).unwrap());
-        assert!(!exclusive_upper_absence_cache_enabled(Some(OsStr::new("0"))).unwrap());
-        assert!(exclusive_upper_absence_cache_enabled(Some(OsStr::new("1"))).unwrap());
-        for invalid in [
-            OsStr::new(""),
-            OsStr::new("off"),
-            OsStr::new("true"),
-            OsStr::new("2"),
-            OsStr::new(" 1"),
-            OsStr::new("1 "),
-            OsStr::from_bytes(b"\xff"),
-        ] {
-            assert_eq!(
-                exclusive_upper_absence_cache_enabled(Some(invalid))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput,
-            );
-        }
-    }
-
-    #[test]
-    fn directory_reference_capacity_defaults_and_bounds_are_explicit() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
-        assert_eq!(directory_cache_capacity(None).unwrap(), 256);
-        for capacity in [1, 256, 1024, 4096] {
-            assert_eq!(
-                directory_cache_capacity(Some(OsStr::new(&capacity.to_string()))).unwrap(),
-                capacity
-            );
-        }
-        for invalid in [
-            OsStr::new(""),
-            OsStr::new("0"),
-            OsStr::new("4097"),
-            OsStr::new("-1"),
-            OsStr::new("+1024"),
-            OsStr::new(" 1024"),
-            OsStr::new("1024 "),
-            OsStr::new("1.5"),
-            OsStr::new("184467440737095516160"),
-            OsStr::from_bytes(b"\xff"),
-        ] {
-            assert_eq!(
-                directory_cache_capacity(Some(invalid)).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput,
-            );
-        }
-    }
-
-    #[test]
-    fn root_data_cache_defaults_to_root_only_and_has_an_off_control() {
-        for setting in [None, Some("root-data")] {
-            assert!(root_data_cache_enabled("/dev/root", setting).unwrap());
-            assert!(!root_data_cache_enabled("pvisor-workspace", setting).unwrap());
-            assert!(!root_data_cache_enabled("tools", setting).unwrap());
-        }
-        assert!(!root_data_cache_enabled("/dev/root", Some("off")).unwrap());
-        for unsupported in ["", "combined", "root-meta", "work-meta", "ro-noopen"] {
-            assert_eq!(
-                root_data_cache_enabled("/dev/root", Some(unsupported))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput,
-            );
+            for value in [b"".as_slice(), b"off", b"true", b"2", b" 1", b"1 ", b"\xff"] {
+                let result = FsProfile::parse(|name| {
+                    (name == key).then(|| OsStr::from_bytes(value).to_owned())
+                });
+                assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+            }
         }
     }
 

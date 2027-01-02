@@ -1,4 +1,5 @@
 //! Terminal presentation of OCI observations; never writes workload stdout.
+use crate::terminal::bytes;
 use pvisor::docker::PullProgress;
 use std::{
     io::{self, IsTerminal, Write},
@@ -164,21 +165,6 @@ fn short_id(digest: &str) -> String {
         .collect::<String>()
         .escape_debug()
         .to_string()
-}
-
-fn bytes(value: u64) -> String {
-    let mut size = value as f64;
-    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
-        if size < 1024.0 || unit == "TiB" {
-            return if unit == "B" {
-                format!("{value} B")
-            } else {
-                format!("{size:.1} {unit}")
-            };
-        }
-        size /= 1024.0;
-    }
-    unreachable!()
 }
 
 #[cfg(test)]

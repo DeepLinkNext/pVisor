@@ -12,6 +12,9 @@ pub(crate) const MAC_WORKSPACE: &str = "On Apple Silicon, stage the current proj
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
+    /// Exit 1 if the source is ineligible for saved versions. Does not verify the image or guest.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<std::path::PathBuf>,
     /// Exit 1 after reporting if VM creation or firmware discovery did not pass.
     #[arg(long)]
     check_vm: bool,
@@ -155,7 +158,35 @@ pub(crate) fn print(args: Args) -> anyhow::Result<i32> {
     #[cfg(not(unix))]
     let cache_warning: Option<&str> = None;
     let ready = vm_ready(&vm);
-    let exit = i32::from(args.check_vm && !ready);
+    #[cfg(unix)]
+    let mut scan = None;
+    #[cfg(unix)]
+    let workspace = args.workspace.map(
+        |path| match pvisor::session_service::WorkspaceStorage::scan(&path) {
+            Ok(report) => {
+                let result = match &report.blocker {
+                    Some(reason) => check("unavailable", reason),
+                    None => check(
+                        "eligible",
+                        "source only; use run --versioned to require history at launch",
+                    ),
+                };
+                scan = Some(report);
+                result
+            }
+            Err(error) => check("unavailable", format!("{error:#}")),
+        },
+    );
+    #[cfg(windows)]
+    let workspace = args.workspace.map(|_| {
+        check(
+            "unsupported",
+            "versioned workspaces require Linux x86-64 RNGK",
+        )
+    });
+    let exit = i32::from(
+        args.check_vm && !ready || workspace.as_ref().is_some_and(|c| c.status != "eligible"),
+    );
     let host_checks_passed = [&owner, &fuse, &filesystem, &network, &scratch]
         .iter()
         .all(|c| c.status == "available");
@@ -225,6 +256,13 @@ pub(crate) fn print(args: Args) -> anyhow::Result<i32> {
         if let Some(warning) = cache_warning {
             report["cache_warning"] = warning.into();
         }
+        if let Some(workspace) = workspace {
+            report["workspace"] = serde_json::to_value(workspace)?;
+            #[cfg(unix)]
+            {
+                report["workspace"]["scan"] = serde_json::to_value(scan)?;
+            }
+        }
         writeln!(out, "{report}")?;
     } else {
         writeln!(
@@ -234,6 +272,33 @@ pub(crate) fn print(args: Args) -> anyhow::Result<i32> {
             consts::OS,
             consts::ARCH
         )?;
+        if let Some(workspace) = workspace {
+            writeln!(
+                out,
+                "Versioned workspace: {} ({})",
+                workspace.status, workspace.reason
+            )?;
+            #[cfg(unix)]
+            if let Some(scan) = scan {
+                writeln!(
+                    out,
+                    "  {} files, {} entries, {}{} (limits: 65,536 entries, 64 MiB)",
+                    scan.files,
+                    scan.entries,
+                    crate::terminal::bytes(scan.bytes),
+                    if scan.complete { "" } else { " (partial scan)" }
+                )?;
+                for (name, bytes) in scan.largest {
+                    writeln!(out, "  {:>12}  {name:?}", crate::terminal::bytes(bytes))?;
+                }
+                if scan.blocker.is_some() {
+                    writeln!(
+                        out,
+                        "  Stage only the project sources; keep generated files and dependency caches outside the bind."
+                    )?;
+                }
+            }
+        }
         let brief = !args.verbose && out.is_terminal();
         if !brief && let Ok(path) = std::env::current_exe() {
             writeln!(out, "CLI: {path:?}")?;

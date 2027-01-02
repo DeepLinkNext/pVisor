@@ -22,6 +22,7 @@ use rand::{rng, rngs::ThreadRng, Rng};
 use vm_memory::GuestMemoryMmap;
 
 pub struct MuxerThread {
+    direct_ring: bool,
     stop: Arc<AtomicBool>,
     stopfd: Arc<EventFd>,
     initialized: bool,
@@ -37,6 +38,7 @@ pub struct MuxerThread {
 }
 
 pub(super) struct MuxerThreadConfig {
+    pub direct_ring: bool,
     pub stop: Arc<AtomicBool>,
     pub stopfd: Arc<EventFd>,
     pub cid: u64,
@@ -53,6 +55,7 @@ pub(super) struct MuxerThreadConfig {
 impl MuxerThread {
     pub fn new(config: MuxerThreadConfig) -> Self {
         let MuxerThreadConfig {
+            direct_ring,
             stop,
             stopfd,
             cid,
@@ -66,6 +69,7 @@ impl MuxerThread {
             unix_ipc_port_map,
         } = config;
         MuxerThread {
+            direct_ring,
             stop,
             stopfd,
             initialized: false,
@@ -151,6 +155,7 @@ impl MuxerThread {
                     local_port,
                     peer_port,
                     Some(accept_fd),
+                    self.direct_ring,
                     super::proxy::ProxyGuest {
                         cid: self.cid,
                         mem: self.mem.clone(),

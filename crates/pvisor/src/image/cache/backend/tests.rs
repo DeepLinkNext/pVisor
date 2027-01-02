@@ -720,15 +720,6 @@ fn v2_inventory_negative_receipt_write_failure_is_not_enoent() {
 }
 
 #[test]
-fn v2_override_disables_only_exact_zero() {
-    assert!(lazy_image_v2(None));
-    assert!(!lazy_image_v2(Some(OsStr::new("0"))));
-    for value in ["", "false", "00", " 0", "1"] {
-        assert!(lazy_image_v2(Some(OsStr::new(value))));
-    }
-}
-
-#[test]
 fn v2_second_cold_probe_batches_metadata_but_never_content() {
     let (temp, server, client, digest) = fixture();
     let mut filesystem = RemoteFs::new(
@@ -739,7 +730,7 @@ fn v2_second_cold_probe_batches_metadata_but_never_content() {
         false,
     )
     .unwrap();
-    filesystem.prefetch_enabled = true;
+    assert!(filesystem.prefetch_enabled);
     let large = filesystem.child(1, OsStr::new("large")).unwrap();
     assert_eq!(server.stats.load(Ordering::Relaxed), 2);
     assert_eq!(server.lists.load(Ordering::Relaxed), 0);
@@ -1276,7 +1267,7 @@ fn portable_backend(
     metadata: PathBuf,
     pages: bool,
 ) -> anyhow::Result<RemoteFs> {
-    RemoteFs::new_with_overrides(client, handle, blocks, Some(metadata), pages, None, None)
+    RemoteFs::new(client, handle, blocks, Some(metadata), pages)
 }
 
 fn json_receipts(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -1470,7 +1461,7 @@ fn unknown_metadata_capability_keeps_socket_metadata_on_rpc_without_probe() {
     let (temp, server, client, handle, pages) = portable_fixture(false);
     let mut source =
         RemoteFs::new(client, handle, temp.path().join("blocks"), None, false).unwrap();
-    source.prefetch_enabled = false;
+    assert!(source.prefetch_enabled);
     assert!(source.metadata_reader.is_none());
     source.child(1, OsStr::new("large")).unwrap();
     source.entries(1).unwrap();
@@ -1481,24 +1472,17 @@ fn unknown_metadata_capability_keeps_socket_metadata_on_rpc_without_probe() {
 }
 
 #[test]
-fn index_page_rollout_requires_all_gates_and_only_exact_zero_disables() {
-    assert!(index_pages_enabled(true, true, true, None));
-    assert!(index_pages_enabled(
-        true,
-        true,
-        true,
-        Some(OsStr::new("false"))
-    ));
-    assert!(index_pages_enabled(true, true, true, Some(OsStr::new(""))));
-    assert!(!index_pages_enabled(
-        true,
-        true,
-        true,
-        Some(OsStr::new("0"))
-    ));
-    assert!(!index_pages_enabled(false, true, true, None));
-    assert!(!index_pages_enabled(true, false, true, None));
-    assert!(!index_pages_enabled(true, true, false, None));
+fn local_metadata_does_not_use_socket_index_pages() {
+    let (temp, _server, _client, handle, _) = portable_fixture(false);
+    let local = CacheClient::new(
+        format!("file://{}", temp.path().join("shared").display()),
+        None,
+    )
+    .unwrap();
+    let mut source = RemoteFs::new(local, handle, temp.path().join("blocks"), None, true).unwrap();
+    assert!(source.metadata_reader.is_none());
+    assert!(source.prefetch_enabled);
+    assert!(source.child(1, OsStr::new("large")).is_ok());
 }
 
 #[test]
@@ -1511,14 +1495,12 @@ fn index_page_corruption_and_transport_failure_never_fall_back_to_guest_rpcs() {
     bytes[metadata_root_offset(&root)] ^= 1;
     fs::write(index, bytes).unwrap();
     assert!(
-        RemoteFs::new_with_overrides(
+        RemoteFs::new(
             client,
             handle.clone(),
             temp.path().join("blocks"),
             None,
             true,
-            None,
-            None,
         )
         .is_err()
     );
@@ -1535,18 +1517,7 @@ fn index_page_corruption_and_transport_failure_never_fall_back_to_guest_rpcs() {
         .unwrap(),
         false,
     );
-    assert!(
-        RemoteFs::new_with_overrides(
-            client,
-            handle,
-            temp.path().join("blocks"),
-            None,
-            true,
-            None,
-            None,
-        )
-        .is_err()
-    );
+    assert!(RemoteFs::new(client, handle, temp.path().join("blocks"), None, true).is_err());
 }
 
 #[test]
@@ -1577,17 +1548,9 @@ fn index_page_authorization_failure_is_not_a_legacy_downgrade_signal() {
         CacheClient::new(format!("unix://{}", path.display()), None).unwrap(),
         false,
     );
-    let error = RemoteFs::new_with_overrides(
-        client,
-        handle,
-        temp.path().join("blocks"),
-        None,
-        true,
-        None,
-        None,
-    )
-    .err()
-    .expect("metadata authorization must fail");
+    let error = RemoteFs::new(client, handle, temp.path().join("blocks"), None, true)
+        .err()
+        .expect("metadata authorization must fail");
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::PermissionDenied

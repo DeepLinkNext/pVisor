@@ -264,7 +264,6 @@ def exercise(
     env = dict(
         os.environ,
         PVISOR_GUEST_KERNEL="rust-native",
-        PVISOR_REQUIRE_ROOT_WAL="1",
         PVISOR_STARTUP_PROFILE="1",
         PVISOR_STARTUP_TIMING="1",
         PVISOR_DOCKER_HOME=str(root / "store"),
