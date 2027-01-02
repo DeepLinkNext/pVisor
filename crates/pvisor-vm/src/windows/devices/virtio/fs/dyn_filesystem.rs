@@ -428,21 +428,6 @@ pub trait DynFileSystem: Send + Sync {
         Err(io::Error::from_raw_os_error(LINUX_ENOSYS))
     }
 
-    /// Get file lock (not yet supported).
-    fn getlk(&self) -> io::Result<()> {
-        Err(io::Error::from_raw_os_error(LINUX_ENOSYS))
-    }
-
-    /// Set file lock (not yet supported).
-    fn setlk(&self) -> io::Result<()> {
-        Err(io::Error::from_raw_os_error(LINUX_ENOSYS))
-    }
-
-    /// Set file lock and wait (not yet supported).
-    fn setlkw(&self) -> io::Result<()> {
-        Err(io::Error::from_raw_os_error(LINUX_ENOSYS))
-    }
-
     /// Map block index to block number (not yet supported).
     fn bmap(&self) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(LINUX_ENOSYS))
@@ -888,18 +873,6 @@ impl FileSystem for DynFileSystemAdapter {
         self.0.ioctl(
             ctx, inode, handle, flags, cmd, arg, in_size, out_size, exit_code,
         )
-    }
-
-    fn getlk(&self) -> io::Result<()> {
-        self.0.getlk()
-    }
-
-    fn setlk(&self) -> io::Result<()> {
-        self.0.setlk()
-    }
-
-    fn setlkw(&self) -> io::Result<()> {
-        self.0.setlkw()
     }
 
     fn bmap(&self) -> io::Result<()> {

@@ -557,7 +557,7 @@ x86_64/test 条件，大端写入只供单测使用。
 virtio-fs 共用 Linux 客体协议布局（`fuse.rs`）、文件系统操作接口
 （`filesystem.rs`）和请求扩展、目录项及回复编解码（`wire.rs`）。
 定义协议位不代表支持该能力。各平台的 `server.rs` 独立处理 INIT 协商和操作分派；
-Windows 不协商 Unix 的缓存扩展和映射对齐，也不发送扩展 OPEN 标记。
+Windows 不协商 Unix 的缓存扩展、映射对齐或远程 POSIX/flock 文件锁，也不发送扩展 OPEN 标记。
 宿主属性转换、文件 I/O、描述符和队列生命周期由各后端负责。Windows 使用自己的
 `InodeTable`，不使用 Unix 的 `MultikeyBTreeMap` 或快照实现。
 

@@ -215,7 +215,7 @@ bitflags! {
         /// Indicates that the filesystem supports "remote" locking.
         ///
         /// This feature is not enabled by default and should only be set if the filesystem
-        /// implements the `getlk` and `setlk` methods of the `FileSystem` trait.
+        /// implements the `file_lock` method of the `FileSystem` trait.
         const POSIX_LOCKS = POSIX_LOCKS;
 
         /// Kernel sends file handle for fstat, etc... (not yet supported).
@@ -260,8 +260,7 @@ bitflags! {
         /// This feature is not currently supported.
         const SPLICE_READ = SPLICE_READ;
 
-        /// If set, then calls to `flock` will be emulated using POSIX locks and must
-        /// then be handled by the filesystem's `setlock()` handler.
+        /// If set, the filesystem handles `flock` requests through `file_lock` with `LK_FLOCK`.
         ///
         /// If not set, `flock` calls will be handled by the FUSE kernel module internally (so any
         /// access that does not go through the kernel cannot be taken into account).
