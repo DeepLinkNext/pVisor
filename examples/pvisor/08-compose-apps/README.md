@@ -20,7 +20,7 @@
 
 这些是针对 pVisor 当前 Compose 子集的**明确改编配置**，不是上游文件原样兼容的声明：
 
-- 不使用尚未实现的 `restart` 策略、自定义网络、`expose` 或 Docker secrets。
+- 这些改编配置不依赖 `restart` 策略、自定义网络、`expose` 或 Docker secrets。
   默认项目网络仍连接各服务；这不等价于实现自动重启或网络分区。
 - 发布的 HTTP 端口只绑定 `127.0.0.1`，由 runner 选择空闲端口。
 - 使用固定应用版本/数据库版本族，实际拉取的 manifest digest 写入报告。
@@ -68,6 +68,31 @@ Runner 另行下载 Awesome Compose 的 WordPress、Flask/Redis，
 以及 Nextcloud、MinIO 的上游原文件，
 执行 **config 校验**，记录来源 URL、下载内容 SHA-256 和原始错误。
 不会自动删除未知字段来使原配置通过，也不会把这个校验当作部署成功。
+
+## 复测原始 Awesome Compose 项目
+
+`check_awesome.py` 独立于部署 runner。它校验固定上游归档的 SHA-256，
+在临时目录解包，使用独立 Docker Compose 可执行文件（本次对照为 v5.8.1）
+枚举项目和构建参数。不会连接宿主 Docker daemon、拉镜像、启动服务或执行 Dockerfile。
+从仓库根目录运行：
+
+```bash
+mkdir -p target
+curl -fL https://codeload.github.com/docker/awesome-compose/tar.gz/2fee7d3e736cd8a6576bdbc8ac8b85508b5f5959 \
+  -o target/awesome-compose.tar.gz
+python3 examples/pvisor/08-compose-apps/check_awesome.py \
+  --archive target/awesome-compose.tar.gz --binary target/debug/pvisor \
+  --docker-compose /path/to/docker-compose > target/awesome-report.json
+jq .counts target/awesome-report.json
+```
+
+以 `project_preflight` 为主要指标：固定 39 个项目，必须通过 `config` 且服务清单一致；
+上游有本地构建的项目还必须通过 `compose build --check`。
+`all_build_projects` 把配置未通过的本地构建项目也算作失败（固定 27 个），
+`compose_build` 只统计能加载配置的构建项目。`standalone_build` 分别检查
+36 个服务，不受 pVisor 是否能解析整个项目影响。双向 JSON 导出只检查能否解析。
+报告用 `null` 表示通过，字符串记录首个错误；上游清单变化或工具运行异常会中止计分。
+报告中可能包含本地路径。预检通过不代表镜像可构建、外部服务可用或应用部署成功。
 
 ## 运行
 
